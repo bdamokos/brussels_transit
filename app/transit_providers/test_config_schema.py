@@ -259,3 +259,35 @@ def test_redact_config_masks_sensitive_values():
     assert redacted["provider_specific"]["MOBILITY_API_SECONDARY_KEY"] == "<redacted>"
     assert redacted["provider_specific"]["PUBLIC_URL"] == "https://example.test/feed"
     assert redacted["stops"][0]["token"] == "<redacted>"
+
+
+def test_get_provider_config_debug_logs_do_not_leak_secrets(monkeypatch, caplog):
+    """Provider config debug logging must never contain secret values."""
+    import logging
+    from . import config as provider_config_mod
+
+    secret = "s3cr3t-value-that-must-not-be-logged"
+    fake_config = {
+        "PROVIDER_KEYS": {"leaktest": ["API_KEY", "STOP_IDS"]},
+        "LEAKTEST_API_KEY": secret,
+        "LEAKTEST_STOP_IDS": ["1234"],
+        "PROVIDER_CONFIG": {
+            "leaktest": {"provider_specific": {"MOBILITY_API_PRIMARY_KEY": secret}}
+        },
+    }
+    monkeypatch.setattr(
+        provider_config_mod,
+        "get_config",
+        lambda key, default=None: fake_config.get(key, default),
+    )
+    provider_config_mod.get_provider_config.cache_clear()
+    caplog.set_level(logging.DEBUG, logger="transit_providers.config")
+    try:
+        merged = provider_config_mod.get_provider_config("leaktest")
+    finally:
+        provider_config_mod.get_provider_config.cache_clear()
+
+    assert merged["API_KEY"] == secret
+    assert merged["provider_specific"]["MOBILITY_API_PRIMARY_KEY"] == secret
+    assert "1234" in caplog.text
+    assert secret not in caplog.text

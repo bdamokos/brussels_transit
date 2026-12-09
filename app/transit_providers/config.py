@@ -113,7 +113,7 @@ def get_provider_config(provider_name: str) -> Dict[str, Any]:
 
     # Start with provider-specific defaults (least important)
     config = deepcopy(PROVIDER_DEFAULTS.get(provider_name, {}))
-    logger.debug(f"Starting with provider defaults for {provider_name}: {config}")
+    logger.debug(f"Starting with provider defaults for {provider_name}: {redact_config(config)}")
 
     # Get all possible keys for this provider
     possible_keys = set(config.keys())  # Start with keys from provider defaults
@@ -131,7 +131,10 @@ def get_provider_config(provider_name: str) -> Dict[str, Any]:
             f"{provider_upper}_{key}" if not key.startswith(provider_upper) else key
         )
         default_value = get_config(default_key)
-        logger.debug(f"Looking for default value for {default_key}: {default_value}")
+        logger.debug(
+            f"Looking for default value for {default_key}: "
+            f"{redact_config_value(default_key, default_value)}"
+        )
         if default_value is not None:
             if (
                 key in config
@@ -156,11 +159,12 @@ def get_provider_config(provider_name: str) -> Dict[str, Any]:
         deepcopy(provider_config_map.get(provider_name, {})),
     )
     logger.debug(
-        f"Provider config from default.py for {provider_name}: {default_provider_config}"
+        f"Provider config from default.py for {provider_name}: "
+        f"{redact_config(default_provider_config)}"
     )
     if default_provider_config:
         config = deep_update(config, deepcopy(default_provider_config))
-    logger.debug(f"After default.py for {provider_name}: {config}")
+    logger.debug(f"After default.py for {provider_name}: {redact_config(config)}")
 
     # Get user config from local.py and merge it (most important)
     provider_config = get_config("PROVIDER_CONFIG", {})
@@ -173,9 +177,9 @@ def get_provider_config(provider_name: str) -> Dict[str, Any]:
     user_config = deep_update(
         user_config, deepcopy(provider_config.get(provider_name, {}))
     )
-    logger.debug(f"User config from local.py for {provider_name}: {user_config}")
+    logger.debug(f"User config from local.py for {provider_name}: {redact_config(user_config)}")
     if user_config:
         config = deep_update(config, user_config)
-    logger.debug(f"Final merged config for {provider_name}: {config}")
+    logger.debug(f"Final merged config for {provider_name}: {redact_config(config)}")
 
     return config
