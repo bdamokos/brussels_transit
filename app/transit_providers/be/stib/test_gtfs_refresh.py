@@ -160,17 +160,24 @@ def test_stale_complete_feed_refreshes_without_blocking(cache, monkeypatch):
     age_file(cache / "stops.txt")
     release = threading.Event()
 
-    def slow_download(*_args, **_kwargs):
-        assert release.wait(5)
+    def held_download(*_args, **_kwargs):
+        assert release.wait(10)
         return zip_response({"stops.txt": NEW_STOPS, "routes.txt": "new routes"})
 
-    monkeypatch.setattr(gtfs.requests, "get", Mock(side_effect=slow_download))
-    started = time.monotonic()
-    assert gtfs.ensure_gtfs_data()
-    assert time.monotonic() - started < 1
-    assert (cache / "stops.txt").read_text() == OLD_STOPS
-    release.set()
-    gtfs.wait_for_background_refresh()
+    monkeypatch.setattr(gtfs.requests, "get", Mock(side_effect=held_download))
+    result = []
+    caller = threading.Thread(target=lambda: result.append(gtfs.ensure_gtfs_data()))
+    try:
+        caller.start()
+        caller.join(5)
+        # The caller finished while the download is still held back.
+        assert not caller.is_alive()
+        assert result == [True]
+        assert (cache / "stops.txt").read_text() == OLD_STOPS
+    finally:
+        release.set()
+        caller.join()
+        gtfs.wait_for_background_refresh()
     assert (cache / "stops.txt").read_text() == NEW_STOPS
 
 
@@ -274,14 +281,14 @@ def test_failed_restoration_marks_cache_unusable_and_keeps_backups(cache, monkey
 def test_unwritable_marker_leaves_live_feed_untouched(cache, monkeypatch):
     originals = {name: (cache / name).stat().st_mtime_ns for name in ("stops.txt", "routes.txt")}
     full_download(monkeypatch)
-    real_write_text = Path.write_text
+    real_touch = Path.touch
 
-    def failing_write_text(self, *args, **kwargs):
+    def failing_touch(self, *args, **kwargs):
         if self.name == gtfs.DAMAGED_MARKER:
             raise OSError("read-only")
-        return real_write_text(self, *args, **kwargs)
+        return real_touch(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", failing_write_text)
+    monkeypatch.setattr(Path, "touch", failing_touch)
 
     assert not gtfs.download_gtfs_data()
     assert (cache / "stops.txt").read_text() == OLD_STOPS
@@ -312,3 +319,37 @@ def test_failed_retry_keeps_existing_damage_marker(cache, monkeypatch):
     assert (cache / gtfs.DAMAGED_MARKER).exists()
     assert gtfs._cache_state(cache) == (False, False)
     assert not list(cache.glob(".rollback-*"))
+
+
+def test_failed_marker_preparation_keeps_feed_usable(cache, monkeypatch):
+    full_download(monkeypatch)
+    real_touch = Path.touch
+
+    def half_touch(self, *args, **kwargs):
+        if self.name == gtfs.DAMAGED_MARKER:
+            real_touch(self, *args, **kwargs)  # created, then the call fails
+            raise OSError("no space left")
+        return real_touch(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", half_touch)
+
+    assert not gtfs.download_gtfs_data()
+    assert not (cache / gtfs.DAMAGED_MARKER).exists()
+    assert (cache / "stops.txt").read_text() == OLD_STOPS
+    assert gtfs._cache_state(cache)[0]
+
+
+def test_publication_not_reported_until_marker_cleared(cache, monkeypatch):
+    full_download(monkeypatch)
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self.name == gtfs.DAMAGED_MARKER:
+            raise OSError("read-only")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    assert not gtfs._download_gtfs_data(cache)
+    assert (cache / gtfs.DAMAGED_MARKER).exists()
+    assert gtfs._cache_state(cache) == (False, False)

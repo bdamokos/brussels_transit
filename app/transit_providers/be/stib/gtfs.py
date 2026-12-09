@@ -175,10 +175,15 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
             was_damaged = marker.exists()
             try:
                 previous.mkdir()
-                marker.write_text("STIB GTFS publication in progress or not rolled back\n")
+                marker.touch()  # empty file: nothing to write that could fail half-way
             except OSError:
                 logger.error("Could not prepare STIB GTFS publication; keeping the current feed")
                 shutil.rmtree(previous, ignore_errors=True)
+                if not was_damaged:
+                    try:
+                        marker.unlink(missing_ok=True)
+                    except OSError:
+                        logger.error("Could not remove the STIB GTFS publication marker")
                 return False
             moved_aside: list[str] = []  # live files now in previous/
             published: list[str] = []  # new files now live
@@ -205,8 +210,7 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
                         "STIB GTFS rollback incomplete; previous files kept in %s", previous.name
                     )
                 return False
-            _finish_publication(marker, previous)
-            return True
+            return _finish_publication(marker, previous)
 
     except (json.JSONDecodeError, zipfile.BadZipFile):
         logger.error("STIB GTFS endpoint returned an invalid ZIP or JSON file")
@@ -237,14 +241,17 @@ def _restore_previous(
     return ok
 
 
-def _finish_publication(marker: Path, previous: Path, keep_marker: bool = False) -> None:
+def _finish_publication(marker: Path, previous: Path, keep_marker: bool = False) -> bool:
+    """Remove the backups and (unless kept) the marker; False if the marker remains."""
     shutil.rmtree(previous, ignore_errors=True)
     if keep_marker:
-        return
+        return False
     try:
         marker.unlink(missing_ok=True)
     except OSError:
         logger.error("Could not clear the STIB GTFS publication marker")
+        return False
+    return True
 
 
 @lru_cache(maxsize=12)
