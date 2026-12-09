@@ -11,7 +11,7 @@ import inspect
 import logging
 from config import get_config
 import asyncio
-from transit_providers.config import get_provider_config
+from transit_providers.config import get_provider_config, redact_config
 import pytz
 from dataclasses import asdict
 import shutil
@@ -41,7 +41,7 @@ logger = logging.getLogger("delijn")
 logger.setLevel(logging.DEBUG)
 # Get provider configuration
 provider_config = get_provider_config("delijn")
-logger.debug(f"Provider config: {provider_config}")
+logger.debug(f"Provider config: {redact_config(provider_config)}")
 
 # API configuration
 API_URL = provider_config.get("API_URL")
