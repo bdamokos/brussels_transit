@@ -63,6 +63,7 @@ jobs:
             app/test_tls_trust.py \
             app/schedule_explorer/backend/test_bbox_regressions.py \
             app/schedule_explorer/backend/test_memory_regressions.py \
+            app/schedule_explorer/backend/test_provider_refresh.py \
             app/schedule_explorer/backend/test_waiting_reference.py \
             app/schedule_explorer/backend/test_gtfs_precache.py \
             app/schedule_explorer/backend/test_gtfs_identifiers.py \
@@ -71,6 +72,7 @@ jobs:
             app/transit_providers/test_config_schema.py \
             app/transit_providers/test_config_integration.py \
             app/transit_providers/be/letec/test_letec.py \
+            app/transit_providers/be/stib/test_gtfs_refresh.py \
             app/schedule_explorer/backend/test_response_serialization.py \
             app/schedule_explorer/backend/test_timezone.py \
             app/schedule_explorer/frontend/test_security_regressions.py

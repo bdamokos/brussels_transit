@@ -69,8 +69,9 @@ async def health():
 
 # Global variables
 feed: Optional[FlixbusFeed] = None
-current_provider: Optional[str] = None
+current_provider: Optional[Provider] = None
 available_providers: List[Provider] = []
+providers_metadata_version: Optional[Tuple[int, int, int]] = None
 logger = logging.getLogger("schedule_explorer.backend")
 db: Optional[MobilityAPI] = None
 
@@ -146,7 +147,7 @@ async def ensure_provider_loaded(
             - message: Status message explaining the current state
             - provider: Provider object if found, None otherwise
     """
-    global feed, current_provider, available_providers
+    global feed, current_provider
 
     # Check provider availability
     is_local, can_download, provider = await check_provider_availability(provider_id)
@@ -169,12 +170,13 @@ async def ensure_provider_loaded(
         # Download the provider
         try:
             logger.info(f"Downloading provider {provider_id}...")
+            reload_download_metadata()
             result = db.download_latest_dataset(provider_id, str(DOWNLOAD_DIR))
             if not result:
                 return False, f"Failed to download provider {provider_id}", None
 
             # Refresh available providers after download
-            available_providers = find_gtfs_directories()
+            refresh_available_providers()
 
             # Refresh provider info after download
             is_local, can_download, provider = await check_provider_availability(
@@ -193,7 +195,7 @@ async def ensure_provider_loaded(
             return False, f"Error downloading provider {provider_id}: {str(e)}", None
 
     # At this point, provider exists locally
-    if feed is not None and current_provider == provider.id:
+    if feed is not None and current_provider == provider:
         return True, "Provider already loaded", provider
 
     # Try to load the provider
@@ -231,7 +233,7 @@ async def ensure_provider_loaded(
 
         logger.info(f"Loading GTFS data for provider {provider_id}...")
         feed = load_feed(str(dataset_dir))
-        current_provider = provider.id
+        current_provider = provider
         logger.info(f"Successfully loaded GTFS data for provider {provider_id}")
         return True, f"Loaded GTFS data for {provider_id}", provider
     except Exception as e:
@@ -352,21 +354,49 @@ def find_gtfs_directories() -> List[Provider]:
     return list(providers.values())
 
 
+def _get_metadata_version() -> Optional[Tuple[int, int, int]]:
+    try:
+        stat = (DOWNLOAD_DIR / "datasets_metadata.json").stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def refresh_available_providers() -> None:
+    global available_providers, providers_metadata_version
+
+    # Take the version before scanning so a concurrent write triggers another scan.
+    providers_metadata_version = _get_metadata_version()
+    available_providers = find_gtfs_directories()
+
+
 def get_provider_by_id(provider_id: str) -> Optional[Provider]:
-    """Get provider by either its raw ID or long ID."""
-    global available_providers
+    """Get a local provider by raw ID or its backward-compatible long ID."""
+    # Each worker has its own cache, so even a hit can refer to an older dataset.
+    if _get_metadata_version() != providers_metadata_version or not available_providers:
+        refresh_available_providers()
+        return _find_provider_by_id(provider_id)
 
-    # Refresh available providers if empty
-    if not available_providers:
-        available_providers = find_gtfs_directories()
+    provider = _find_provider_by_id(provider_id)
+    if provider is None:
+        refresh_available_providers()
+        provider = _find_provider_by_id(provider_id)
+    return provider
 
-    # First try to find by raw ID (this is the preferred method)
+
+def _find_provider_by_id(provider_id: str) -> Optional[Provider]:
     provider = next((p for p in available_providers if p.raw_id == provider_id), None)
-    if provider:
-        return provider
+    return provider or next((p for p in available_providers if p.id == provider_id), None)
 
-    # If not found, try to find by long ID (for backward compatibility)
-    return next((p for p in available_providers if p.id == provider_id), None)
+
+def reload_download_metadata() -> None:
+    db.reload_metadata()
+    # MobilityAPI can retain metadata for removed directories after saving changes.
+    # Exclude those records so a later download cannot reuse a deleted path.
+    db.datasets = {
+        key: dataset for key, dataset in db.datasets.items()
+        if dataset.download_path.is_dir()
+    }
 
 
 @app.get("/api/providers/search", response_model=List[Dict])
@@ -509,9 +539,11 @@ async def download_gtfs(provider_id: str):
         DOWNLOAD_DIR.mkdir(exist_ok=True)
 
         # Download the GTFS data
+        reload_download_metadata()
         result = db.download_latest_dataset(provider_id, str(DOWNLOAD_DIR))
 
         if result:
+            refresh_available_providers()
             return {
                 "status": "success",
                 "message": f"Downloaded GTFS data for {provider_id}",
@@ -537,15 +569,15 @@ async def get_providers():
 @app.on_event("startup")
 async def startup_event():
     """Load available GTFS providers on startup"""
-    global available_providers, db
-    available_providers = find_gtfs_directories()
+    global db
+    refresh_available_providers()
     db = MobilityAPI(data_dir=DOWNLOAD_DIR)
 
 
 @app.post("/provider/{provider_id}", tags=["providers"])
 async def set_provider(provider_id: str):
     """Set the current GTFS provider and load its data"""
-    global feed, current_provider, available_providers
+    global feed, current_provider
 
     # Get provider info
     provider = get_provider_by_id(provider_id)
@@ -556,7 +588,7 @@ async def set_provider(provider_id: str):
         )
 
     # If the requested provider is already loaded, return early
-    if feed is not None and current_provider == provider.id:
+    if feed is not None and current_provider == provider:
         logger.info(f"Provider {provider.raw_id} already loaded, skipping reload")
         return {
             "status": "success",
@@ -609,7 +641,7 @@ async def set_provider(provider_id: str):
             )
 
         feed = load_feed(str(dataset_dir))
-        current_provider = provider.id
+        current_provider = provider
         return {
             "status": "success",
             "message": f"Loaded GTFS data for {provider.raw_id}",
@@ -1584,7 +1616,9 @@ async def delete_dataset(
 ):
     """Delete a specific dataset for a provider."""
     try:
+        reload_download_metadata()
         db.delete_dataset(provider_id, dataset_id)
+        refresh_available_providers()
         return {
             "status": "success",
             "message": f"Deleted dataset {dataset_id} for provider {provider_id}",
@@ -1602,7 +1636,9 @@ async def delete_provider_datasets(
 ):
     """Delete all datasets for a specific provider."""
     try:
+        reload_download_metadata()
         db.delete_provider_datasets(provider_id)
+        refresh_available_providers()
         return {
             "status": "success",
             "message": f"Deleted all datasets for provider {provider_id}",
@@ -1616,7 +1652,9 @@ async def delete_provider_datasets(
 async def delete_all_datasets():
     """Delete all downloaded datasets."""
     try:
+        reload_download_metadata()
         db.delete_all_datasets()
+        refresh_available_providers()
         return {
             "status": "success",
             "message": "Deleted all datasets",
