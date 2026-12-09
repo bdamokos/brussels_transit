@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import threading
 import time
 import zipfile
 from datetime import date, datetime, timedelta
@@ -158,13 +159,28 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
             downloaded_validity_files = {
                 name for name in VALIDITY_FILES if (staged / name).is_file()
             }
-            for path in staged.glob("*.txt"):
-                if path.is_file():
-                    path.replace(gtfs_dir / path.name)
-            for name in VALIDITY_FILES:
-                # The last feed's validity metadata cannot describe the new feed.
-                if name not in downloaded_validity_files:
-                    (gtfs_dir / name).unlink(missing_ok=True)
+            # Move each live file aside before publishing its replacement, so a failure
+            # part-way through can put the previous feed back instead of leaving a mix.
+            previous = staged / ".previous"
+            previous.mkdir()
+            touched: list[str] = []
+            try:
+                for path in sorted(p for p in staged.glob("*.txt") if p.is_file()):
+                    target = gtfs_dir / path.name
+                    touched.append(path.name)
+                    if target.exists():
+                        target.replace(previous / path.name)
+                    path.replace(target)
+                for name in VALIDITY_FILES:
+                    # The last feed's validity metadata cannot describe the new feed.
+                    target = gtfs_dir / name
+                    if name not in downloaded_validity_files and target.exists():
+                        touched.append(name)
+                        target.replace(previous / name)
+            except OSError:
+                logger.error("Could not publish the new STIB GTFS; restoring the previous feed")
+                _restore_previous(gtfs_dir, previous, touched)
+                return False
             return True
 
     except (json.JSONDecodeError, zipfile.BadZipFile):
@@ -173,6 +189,17 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
     except Exception as e:
         logger.error("Could not download STIB GTFS: %s", type(e).__name__)
         return False
+
+
+def _restore_previous(gtfs_dir: Path, previous: Path, touched: list[str]) -> None:
+    for name in reversed(touched):
+        try:
+            if (previous / name).exists():
+                (previous / name).replace(gtfs_dir / name)
+            else:
+                (gtfs_dir / name).unlink(missing_ok=True)
+        except OSError:
+            logger.error("Could not restore STIB GTFS file %s", name)
 
 
 @lru_cache(maxsize=12)
@@ -232,14 +259,9 @@ def _cache_state(gtfs_dir: Path) -> tuple[bool, bool]:
     return True, fresh and _feed_end_date(gtfs_dir) >= datetime.now(GTFS_TIMEZONE).date()
 
 
-def _refresh_gtfs(force: bool = False) -> bool:
-    if not GTFS_DIR:
-        return False
-    gtfs_dir = Path(GTFS_DIR)
+def _refresh_locked(gtfs_dir: Path, force: bool) -> bool:
+    """Download under the cross-worker lock; return whether a complete feed is usable."""
     complete, fresh = _cache_state(gtfs_dir) if not force else (False, False)
-    if fresh:
-        return True
-
     gtfs_dir.mkdir(parents=True, exist_ok=True)
     with (gtfs_dir / ".download.lock").open("a+b") as lock:
         try:
@@ -252,14 +274,15 @@ def _refresh_gtfs(force: bool = False) -> bool:
             if fresh:
                 return True
             last_attempt = os.fstat(lock.fileno())
+            # Back off after a recent attempt, with or without a complete fallback,
+            # so callers (including ones that queued on the lock) use their fallback.
             if (
-                complete
-                and last_attempt.st_size
+                last_attempt.st_size
                 and time.time() - last_attempt.st_mtime < GTFS_REFRESH_RETRY_DELAY
             ):
-                return True
+                return complete
         downloaded = _download_gtfs_data(gtfs_dir)
-        # Share the retry delay across workers while a complete fallback exists.
+        # Share the retry delay across workers.
         if not os.fstat(lock.fileno()).st_size:
             lock.write(b"1")
             lock.flush()
@@ -271,13 +294,59 @@ def _refresh_gtfs(force: bool = False) -> bool:
         return complete
 
 
+_background_guard = threading.Lock()
+_background_thread: threading.Thread | None = None
+
+
+def _background_refresh(gtfs_dir: Path) -> None:
+    try:
+        _refresh_locked(gtfs_dir, False)
+    except Exception as e:
+        logger.error("Background STIB GTFS refresh failed: %s", type(e).__name__)
+
+
+def _start_background_refresh(gtfs_dir: Path) -> None:
+    global _background_thread
+    with _background_guard:
+        if _background_thread is not None and _background_thread.is_alive():
+            return
+        _background_thread = threading.Thread(
+            target=_background_refresh, args=(gtfs_dir,), name="stib-gtfs-refresh", daemon=True
+        )
+        _background_thread.start()
+
+
+def wait_for_background_refresh(timeout: float | None = None) -> None:
+    """Wait for a running background refresh (used by tests and scripts)."""
+    thread = _background_thread
+    if thread is not None:
+        thread.join(timeout)
+
+
+def _refresh_gtfs(force: bool = False) -> bool:
+    if not GTFS_DIR:
+        return False
+    gtfs_dir = Path(GTFS_DIR)
+    if force:
+        return _refresh_locked(gtfs_dir, True)
+    complete, fresh = _cache_state(gtfs_dir)
+    if fresh:
+        return True
+    if complete:
+        # Old or expired but complete: keep serving it and replace it in the background,
+        # so request paths (e.g. synchronous stop-coordinate lookups) never wait on a download.
+        _start_background_refresh(gtfs_dir)
+        return True
+    return _refresh_locked(gtfs_dir, False)
+
+
 def download_gtfs_data() -> bool:
     """Fetch STIB GTFS from the mobility portal."""
     return _refresh_gtfs(force=True)
 
 
 def ensure_gtfs_data() -> bool:
-    """Refresh missing, old, or expired GTFS, falling back to a complete cache."""
+    """Download missing GTFS; refresh old or expired GTFS in the background."""
     return _refresh_gtfs()
 
 

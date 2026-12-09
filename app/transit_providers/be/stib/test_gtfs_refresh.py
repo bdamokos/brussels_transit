@@ -3,10 +3,12 @@
 import asyncio
 import io
 import os
+import threading
 import time
 import zipfile
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -70,6 +72,7 @@ def test_stale_feed_is_replaced(cache, monkeypatch, reason):
     )
     monkeypatch.setattr(gtfs.requests, "get", download)
     assert gtfs.ensure_gtfs_data()
+    gtfs.wait_for_background_refresh()
     assert (cache / "stops.txt").read_text() == NEW_STOPS
     assert (cache / "routes.txt").read_text() == "new routes"
     assert not (cache / f"{reason}.txt").exists()
@@ -122,6 +125,7 @@ def test_failed_download_preserves_existing_feed(cache, monkeypatch, failure):
     original_mtime = (cache / "stops.txt").stat().st_mtime_ns
 
     assert gtfs.ensure_gtfs_data()
+    gtfs.wait_for_background_refresh()
     download.assert_called()
     assert (cache / "stops.txt").read_text() == OLD_STOPS
     assert (cache / "stops.txt").stat().st_mtime_ns == original_mtime
@@ -129,6 +133,7 @@ def test_failed_download_preserves_existing_feed(cache, monkeypatch, failure):
     assert not list(cache.glob(".gtfs-*"))
     download.reset_mock()
     assert gtfs.ensure_gtfs_data()
+    gtfs.wait_for_background_refresh()
     download.assert_not_called()
 
 
@@ -145,5 +150,62 @@ def test_stop_api_refreshes_static_feed_even_with_derived_cache(cache, monkeypat
     )
     monkeypatch.setattr(gtfs.requests, "get", download)
 
+    asyncio.run(api.get_stops())  # serves the cached feed and starts the refresh
+    gtfs.wait_for_background_refresh()
     assert list(asyncio.run(api.get_stops())) == ["new"]
     download.assert_called_once()
+
+
+def test_stale_complete_feed_refreshes_without_blocking(cache, monkeypatch):
+    age_file(cache / "stops.txt")
+    release = threading.Event()
+
+    def slow_download(*_args, **_kwargs):
+        assert release.wait(5)
+        return zip_response({"stops.txt": NEW_STOPS, "routes.txt": "new routes"})
+
+    monkeypatch.setattr(gtfs.requests, "get", Mock(side_effect=slow_download))
+    started = time.monotonic()
+    assert gtfs.ensure_gtfs_data()
+    assert time.monotonic() - started < 1
+    assert (cache / "stops.txt").read_text() == OLD_STOPS
+    release.set()
+    gtfs.wait_for_background_refresh()
+    assert (cache / "stops.txt").read_text() == NEW_STOPS
+
+
+def test_incomplete_cache_backs_off_after_failed_download(cache, monkeypatch):
+    (cache / "routes.txt").unlink()
+    download = Mock(side_effect=gtfs.requests.exceptions.ConnectionError())
+    monkeypatch.setattr(gtfs.requests, "get", download)
+
+    assert not gtfs.ensure_gtfs_data()
+    download.assert_called_once()
+    assert not gtfs.ensure_gtfs_data()
+    download.assert_called_once()
+
+
+def test_failed_publication_restores_previous_feed(cache, monkeypatch):
+    (cache / "feed_info.txt").write_text("feed_end_date\n20991231\n")
+    originals = {name: (cache / name).stat().st_mtime_ns for name in ("stops.txt", "routes.txt")}
+    monkeypatch.setattr(
+        gtfs.requests,
+        "get",
+        Mock(return_value=zip_response({"stops.txt": NEW_STOPS, "routes.txt": "new routes"})),
+    )
+    real_replace = Path.replace
+
+    def failing_replace(self, target):
+        # Files publish in name order: routes.txt goes live, then stops.txt fails.
+        if self.name == "stops.txt" and self.parent.name.startswith(".gtfs-") and Path(target).parent == cache:
+            raise OSError("disk full")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+
+    assert not gtfs.download_gtfs_data()
+    assert (cache / "stops.txt").read_text() == OLD_STOPS
+    assert (cache / "routes.txt").read_text() == "old routes"
+    assert (cache / "feed_info.txt").exists()
+    assert {name: (cache / name).stat().st_mtime_ns for name in originals} == originals
+    assert not list(cache.glob(".gtfs-*"))
