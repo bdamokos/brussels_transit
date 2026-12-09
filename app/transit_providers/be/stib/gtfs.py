@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 import zipfile
@@ -35,7 +36,8 @@ GTFS_CACHE_DURATION = provider_config.get("GTFS_CACHE_DURATION", 86400 * 30)
 GTFS_REFRESH_RETRY_DELAY = 300
 GTFS_TIMEZONE = ZoneInfo("Europe/Brussels")
 VALIDITY_FILES = ("feed_info.txt", "calendar.txt", "calendar_dates.txt")
-# Written when a failed publication could not be rolled back; the cache is then unusable
+# Written before live files change and removed once publication or its rollback completes.
+# While present (publication running, interrupted, or not rolled back) the cache is unusable
 # until a complete download replaces it.
 DAMAGED_MARKER = ".gtfs_damaged"
 if GTFS_DIR is not None:
@@ -164,8 +166,17 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
             }
             # Move each live file aside before publishing its replacement, so a failure
             # part-way through can put the previous feed back instead of leaving a mix.
-            previous = staged / ".previous"
-            previous.mkdir()
+            # The marker and the backup folder (outside the temporary directory, so its
+            # cleanup never deletes backups) exist before any live file changes.
+            marker = gtfs_dir / DAMAGED_MARKER
+            previous = gtfs_dir / f".rollback-{time.time_ns()}"
+            try:
+                previous.mkdir()
+                marker.write_text("STIB GTFS publication in progress or not rolled back\n")
+            except OSError:
+                logger.error("Could not prepare STIB GTFS publication; keeping the current feed")
+                shutil.rmtree(previous, ignore_errors=True)
+                return False
             moved_aside: list[str] = []  # live files now in previous/
             published: list[str] = []  # new files now live
             try:
@@ -184,10 +195,14 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
                         moved_aside.append(name)
             except OSError:
                 logger.error("Could not publish the new STIB GTFS; restoring the previous feed")
-                if not _restore_previous(gtfs_dir, previous, moved_aside, published):
-                    _keep_rollback(gtfs_dir, previous)
+                if _restore_previous(gtfs_dir, previous, moved_aside, published):
+                    _finish_publication(marker, previous)
+                else:
+                    logger.error(
+                        "STIB GTFS rollback incomplete; previous files kept in %s", previous.name
+                    )
                 return False
-            (gtfs_dir / DAMAGED_MARKER).unlink(missing_ok=True)
+            _finish_publication(marker, previous)
             return True
 
     except (json.JSONDecodeError, zipfile.BadZipFile):
@@ -219,18 +234,12 @@ def _restore_previous(
     return ok
 
 
-def _keep_rollback(gtfs_dir: Path, previous: Path) -> None:
-    """Keep unrestored backups outside the temporary directory and mark the cache unusable."""
+def _finish_publication(marker: Path, previous: Path) -> None:
+    shutil.rmtree(previous, ignore_errors=True)
     try:
-        (gtfs_dir / DAMAGED_MARKER).write_text("previous feed could not be restored\n")
+        marker.unlink(missing_ok=True)
     except OSError:
-        logger.error("Could not mark the STIB GTFS cache as damaged")
-    try:
-        kept = gtfs_dir / f".rollback-{time.time_ns()}"
-        previous.replace(kept)
-        logger.error("STIB GTFS rollback incomplete; previous files kept in %s", kept.name)
-    except OSError:
-        logger.error("Could not keep the STIB GTFS rollback files")
+        logger.error("Could not clear the STIB GTFS publication marker")
 
 
 @lru_cache(maxsize=12)

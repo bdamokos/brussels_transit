@@ -209,6 +209,8 @@ def test_failed_publication_restores_previous_feed(cache, monkeypatch):
     assert (cache / "feed_info.txt").exists()
     assert {name: (cache / name).stat().st_mtime_ns for name in originals} == originals
     assert not list(cache.glob(".gtfs-*"))
+    assert not list(cache.glob(".rollback-*"))
+    assert not (cache / gtfs.DAMAGED_MARKER).exists()
 
 
 def full_download(monkeypatch):
@@ -226,7 +228,7 @@ def test_failed_backup_move_keeps_live_files(cache, monkeypatch):
 
     def failing_replace(self, target):
         # routes.txt is published; moving the live stops.txt aside then fails.
-        if self == cache / "stops.txt" and Path(target).parent.name == ".previous":
+        if self == cache / "stops.txt" and Path(target).parent.name.startswith(".rollback-"):
             raise OSError("disk full")
         return real_replace(self, target)
 
@@ -237,6 +239,7 @@ def test_failed_backup_move_keeps_live_files(cache, monkeypatch):
     assert (cache / "stops.txt").stat().st_mtime_ns == original
     assert (cache / "routes.txt").read_text() == "old routes"
     assert not (cache / gtfs.DAMAGED_MARKER).exists()
+    assert not list(cache.glob(".rollback-*"))
     assert gtfs._cache_state(cache)[0]
 
 
@@ -248,7 +251,7 @@ def test_failed_restoration_marks_cache_unusable_and_keeps_backups(cache, monkey
         target = Path(target)
         if self.name == "stops.txt" and self.parent.name.startswith(".gtfs-") and target.parent == cache:
             raise OSError("disk full")  # publishing stops.txt fails
-        if self.name == "routes.txt" and self.parent.name == ".previous" and target.parent == cache:
+        if self.name == "routes.txt" and self.parent.name.startswith(".rollback-") and target.parent == cache:
             raise OSError("disk full")  # restoring routes.txt fails too
         return real_replace(self, target)
 
@@ -266,3 +269,27 @@ def test_failed_restoration_marks_cache_unusable_and_keeps_backups(cache, monkey
     assert gtfs.download_gtfs_data()
     assert not (cache / gtfs.DAMAGED_MARKER).exists()
     assert (cache / "routes.txt").read_text() == "new routes"
+
+
+def test_unwritable_marker_leaves_live_feed_untouched(cache, monkeypatch):
+    originals = {name: (cache / name).stat().st_mtime_ns for name in ("stops.txt", "routes.txt")}
+    full_download(monkeypatch)
+    real_write_text = Path.write_text
+
+    def failing_write_text(self, *args, **kwargs):
+        if self.name == gtfs.DAMAGED_MARKER:
+            raise OSError("read-only")
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+    assert not gtfs.download_gtfs_data()
+    assert (cache / "stops.txt").read_text() == OLD_STOPS
+    assert {name: (cache / name).stat().st_mtime_ns for name in originals} == originals
+    assert not list(cache.glob(".rollback-*"))
+
+
+def test_interrupted_publication_makes_cache_unusable(cache):
+    # A process killed mid-publication leaves the marker behind.
+    (cache / gtfs.DAMAGED_MARKER).write_text("publication in progress\n")
+    assert gtfs._cache_state(cache) == (False, False)
