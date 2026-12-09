@@ -35,6 +35,9 @@ GTFS_CACHE_DURATION = provider_config.get("GTFS_CACHE_DURATION", 86400 * 30)
 GTFS_REFRESH_RETRY_DELAY = 300
 GTFS_TIMEZONE = ZoneInfo("Europe/Brussels")
 VALIDITY_FILES = ("feed_info.txt", "calendar.txt", "calendar_dates.txt")
+# Written when a failed publication could not be rolled back; the cache is then unusable
+# until a complete download replaces it.
+DAMAGED_MARKER = ".gtfs_damaged"
 if GTFS_DIR is not None:
     GTFS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -163,24 +166,28 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
             # part-way through can put the previous feed back instead of leaving a mix.
             previous = staged / ".previous"
             previous.mkdir()
-            touched: list[str] = []
+            moved_aside: list[str] = []  # live files now in previous/
+            published: list[str] = []  # new files now live
             try:
                 for path in sorted(p for p in staged.glob("*.txt") if p.is_file()):
                     target = gtfs_dir / path.name
-                    touched.append(path.name)
                     if target.exists():
                         target.replace(previous / path.name)
+                        moved_aside.append(path.name)
                     path.replace(target)
+                    published.append(path.name)
                 for name in VALIDITY_FILES:
                     # The last feed's validity metadata cannot describe the new feed.
                     target = gtfs_dir / name
                     if name not in downloaded_validity_files and target.exists():
-                        touched.append(name)
                         target.replace(previous / name)
+                        moved_aside.append(name)
             except OSError:
                 logger.error("Could not publish the new STIB GTFS; restoring the previous feed")
-                _restore_previous(gtfs_dir, previous, touched)
+                if not _restore_previous(gtfs_dir, previous, moved_aside, published):
+                    _keep_rollback(gtfs_dir, previous)
                 return False
+            (gtfs_dir / DAMAGED_MARKER).unlink(missing_ok=True)
             return True
 
     except (json.JSONDecodeError, zipfile.BadZipFile):
@@ -191,15 +198,39 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
         return False
 
 
-def _restore_previous(gtfs_dir: Path, previous: Path, touched: list[str]) -> None:
-    for name in reversed(touched):
-        try:
-            if (previous / name).exists():
-                (previous / name).replace(gtfs_dir / name)
-            else:
+def _restore_previous(
+    gtfs_dir: Path, previous: Path, moved_aside: list[str], published: list[str]
+) -> bool:
+    """Undo a partial publication; return False if the previous feed could not be restored."""
+    ok = True
+    for name in published:
+        if name not in moved_aside:  # new file with no predecessor
+            try:
                 (gtfs_dir / name).unlink(missing_ok=True)
+            except OSError:
+                ok = False
+                logger.error("Could not remove new STIB GTFS file %s", name)
+    for name in reversed(moved_aside):
+        try:
+            (previous / name).replace(gtfs_dir / name)
         except OSError:
+            ok = False
             logger.error("Could not restore STIB GTFS file %s", name)
+    return ok
+
+
+def _keep_rollback(gtfs_dir: Path, previous: Path) -> None:
+    """Keep unrestored backups outside the temporary directory and mark the cache unusable."""
+    try:
+        (gtfs_dir / DAMAGED_MARKER).write_text("previous feed could not be restored\n")
+    except OSError:
+        logger.error("Could not mark the STIB GTFS cache as damaged")
+    try:
+        kept = gtfs_dir / f".rollback-{time.time_ns()}"
+        previous.replace(kept)
+        logger.error("STIB GTFS rollback incomplete; previous files kept in %s", kept.name)
+    except OSError:
+        logger.error("Could not keep the STIB GTFS rollback files")
 
 
 @lru_cache(maxsize=12)
@@ -245,6 +276,8 @@ def _feed_end_date(gtfs_dir: Path) -> date:
 
 
 def _cache_state(gtfs_dir: Path) -> tuple[bool, bool]:
+    if (gtfs_dir / DAMAGED_MARKER).exists():
+        return False, False
     try:
         files = [(gtfs_dir / name).stat() for name in _required_gtfs_filenames()]
     except FileNotFoundError:
@@ -289,6 +322,9 @@ def _refresh_locked(gtfs_dir: Path, force: bool) -> bool:
         os.utime(lock.fileno())
         if downloaded:
             return True
+        if force:
+            return False  # an explicit download reports the download itself
+        complete = _cache_state(gtfs_dir)[0]  # a failed rollback marks the cache unusable
         if complete:
             logger.warning("STIB GTFS refresh failed; using cached files")
         return complete

@@ -209,3 +209,60 @@ def test_failed_publication_restores_previous_feed(cache, monkeypatch):
     assert (cache / "feed_info.txt").exists()
     assert {name: (cache / name).stat().st_mtime_ns for name in originals} == originals
     assert not list(cache.glob(".gtfs-*"))
+
+
+def full_download(monkeypatch):
+    monkeypatch.setattr(
+        gtfs.requests,
+        "get",
+        Mock(return_value=zip_response({"stops.txt": NEW_STOPS, "routes.txt": "new routes"})),
+    )
+
+
+def test_failed_backup_move_keeps_live_files(cache, monkeypatch):
+    original = (cache / "stops.txt").stat().st_mtime_ns
+    full_download(monkeypatch)
+    real_replace = Path.replace
+
+    def failing_replace(self, target):
+        # routes.txt is published; moving the live stops.txt aside then fails.
+        if self == cache / "stops.txt" and Path(target).parent.name == ".previous":
+            raise OSError("disk full")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+
+    assert not gtfs.download_gtfs_data()
+    assert (cache / "stops.txt").read_text() == OLD_STOPS
+    assert (cache / "stops.txt").stat().st_mtime_ns == original
+    assert (cache / "routes.txt").read_text() == "old routes"
+    assert not (cache / gtfs.DAMAGED_MARKER).exists()
+    assert gtfs._cache_state(cache)[0]
+
+
+def test_failed_restoration_marks_cache_unusable_and_keeps_backups(cache, monkeypatch):
+    full_download(monkeypatch)
+    real_replace = Path.replace
+
+    def failing_replace(self, target):
+        target = Path(target)
+        if self.name == "stops.txt" and self.parent.name.startswith(".gtfs-") and target.parent == cache:
+            raise OSError("disk full")  # publishing stops.txt fails
+        if self.name == "routes.txt" and self.parent.name == ".previous" and target.parent == cache:
+            raise OSError("disk full")  # restoring routes.txt fails too
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+
+    age_file(cache / "routes.txt")  # stale but (before this attempt) complete cache
+    assert not gtfs._refresh_locked(cache, False)
+    assert (cache / gtfs.DAMAGED_MARKER).exists()
+    assert gtfs._cache_state(cache) == (False, False)
+    kept = list(cache.glob(".rollback-*"))
+    assert len(kept) == 1 and (kept[0] / "routes.txt").read_text() == "old routes"
+
+    # A later complete download clears the damage.
+    monkeypatch.setattr(Path, "replace", real_replace)
+    assert gtfs.download_gtfs_data()
+    assert not (cache / gtfs.DAMAGED_MARKER).exists()
+    assert (cache / "routes.txt").read_text() == "new routes"
