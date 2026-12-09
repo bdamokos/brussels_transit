@@ -9,6 +9,8 @@ ENV LOGS_DIR=/app/logs
 ENV GTFS_PRECACHE_DIR=/app/app/schedule_explorer/backend
 
 COPY requirements.txt .
+# Refresh the cached apt layer when Debian security updates are needed.
+ARG DEBIAN_PACKAGE_CACHE_DATE=2026-12-09
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     curl \
     nano \
