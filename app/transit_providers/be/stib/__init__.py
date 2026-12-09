@@ -9,7 +9,6 @@ from transit_providers.config import get_provider_config, redact_config
 from config import get_config
 import logging
 from transit_providers import TransitProvider, register_provider, PROVIDERS
-from .gtfs import ensure_gtfs_data
 from .get_stop_names import get_stop_names as get_stop_names_from_backend
 from .mobility import mobility_subscription_headers
 from flask import request
@@ -25,11 +24,6 @@ from .api import (
     get_stop_by_name,
 )
 
-from transit_providers.nearest_stop import (
-    get_stop_by_name as generic_get_stop_by_name,
-    ingest_gtfs_stops,
-)
-from dataclasses import asdict
 import json
 from .stop_coordinates import get_stop_coordinates
 from utils import get_client
@@ -296,26 +290,11 @@ class StibProvider(TransitProvider):
 
     async def search_stops(self, query: str, limit: int = 5):
         """Search for STIB stops by name."""
-        return get_stop_by_name(query, limit)
+        return await get_stop_by_name(query, limit)
 
     async def get_stop_by_name(self, name: str, limit: int = 5) -> List[Dict]:
-        """Search for stops by name using the generic function."""
-        try:
-            # Get all stops
-            stops = ingest_gtfs_stops(self.config.get("GTFS_DIR"))
-            if not stops:
-                logger.error("No stops data available")
-                return []
-
-            # Use the generic function
-            matching_stops = generic_get_stop_by_name(stops, name, limit)
-
-            # Convert Stop objects to dictionaries
-            return [asdict(stop) for stop in matching_stops] if matching_stops else []
-
-        except Exception as e:
-            logger.error(f"Error in get_stop_by_name: {e}")
-            return []
+        """Search for STIB stops by name."""
+        return await get_stop_by_name(name, limit)
 
     async def get_stop_coordinates(self, stop_id: str):
         """Get coordinates for a specific stop"""

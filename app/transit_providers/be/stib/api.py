@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from collections import defaultdict
 from .get_stop_names import get_stop_names
 from transit_providers.config import get_provider_config
-from .gtfs import download_gtfs_data
+from .gtfs import ensure_gtfs_data as ensure_static_gtfs
 from transit_providers.nearest_stop import (
     ingest_gtfs_stops,
     get_nearest_stops,
@@ -40,7 +40,6 @@ logger = logging.getLogger("stib")
 
 # Get provider configuration
 provider_config = get_provider_config("stib")
-logger.debug(f"Provider config: {provider_config}")
 
 # API configuration
 API_URL = provider_config.get("API_URL", "")
@@ -69,8 +68,6 @@ DEFAULT_CACHE_DURATION = get_config("CACHE_DURATION")
 # Add this configuration
 SHAPES_CACHE_DIR = get_config("CACHE_DIR") / "stib/shapes"
 SHAPES_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-GTFS_CACHE_DURATION = provider_config.get("GTFS_CACHE_DURATION")
 
 # Add this near the top with other cache variables
 waiting_times_cache = {}
@@ -416,9 +413,8 @@ async def get_route_colors(monitored_lines=None):
     logger.debug("Loading route colors from GTFS (routes.txt)")
     gtfs_path = Path(GTFS_DIR) if GTFS_DIR else Path()
     try:
-        if not gtfs_path.is_dir() or not (gtfs_path / "routes.txt").is_file():
-            logger.info("GTFS routes.txt missing; downloading static feed")
-            await asyncio.to_thread(download_gtfs_data)
+        if GTFS_DIR:
+            await asyncio.to_thread(ensure_static_gtfs)
 
         if not gtfs_path.is_dir() or not (gtfs_path / "routes.txt").is_file():
             logger.error("Could not load routes.txt for route colors")
@@ -1118,11 +1114,10 @@ async def get_route_data(line: str) -> Dict[str, Any]:
 
 async def ensure_gtfs_data() -> Optional[Path]:
     """Ensure GTFS data is downloaded and return path to GTFS directory."""
-    if not GTFS_DIR or not GTFS_DIR.exists() or not (GTFS_DIR / "stops.txt").exists():
-        logger.info("GTFS data not found, downloading...")
-        await asyncio.to_thread(download_gtfs_data)
-    if GTFS_DIR and (GTFS_DIR / "stops.txt").exists():
-        return GTFS_DIR
+    if GTFS_DIR:
+        await asyncio.to_thread(ensure_static_gtfs)
+        if (GTFS_DIR / "stops.txt").is_file():
+            return GTFS_DIR
     return None
 
 
@@ -1130,13 +1125,15 @@ async def get_stops() -> Dict[str, Stop]:
     """Get all stops from GTFS data or cache."""
     cache_path = CACHE_DIR / "stops_gtfs.json"
 
-    # Try to get from cache first
-    cached_stops = get_cached_stops(cache_path)
-    if cached_stops is not None:
-        return cached_stops
-
-    # If not in cache, ensure GTFS data and load stops
     gtfs_dir = await ensure_gtfs_data()
+    if gtfs_dir is None or (
+        cache_path.is_file()
+        and cache_path.stat().st_mtime_ns >= (gtfs_dir / "stops.txt").stat().st_mtime_ns
+    ):
+        cached_stops = get_cached_stops(cache_path)
+        if cached_stops is not None:
+            return cached_stops
+
     if gtfs_dir is None:
         logger.error("Could not get GTFS data")
         return {}
@@ -1171,10 +1168,12 @@ async def get_stop_by_name(name: str, limit: int = 5) -> List[Dict]:
     """
     try:
         # Ensure GTFS data is available
-        await ensure_gtfs_data()
+        gtfs_dir = await ensure_gtfs_data()
+        if gtfs_dir is None:
+            return []
 
         # Get all stops
-        stops = ingest_gtfs_stops(GTFS_DIR)
+        stops = ingest_gtfs_stops(gtfs_dir)
 
         # Use the generic function
         matching_stops = generic_get_stop_by_name(stops, name, limit)
