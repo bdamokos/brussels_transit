@@ -293,3 +293,22 @@ def test_interrupted_publication_makes_cache_unusable(cache):
     # A process killed mid-publication leaves the marker behind.
     (cache / gtfs.DAMAGED_MARKER).write_text("publication in progress\n")
     assert gtfs._cache_state(cache) == (False, False)
+
+
+def test_failed_retry_keeps_existing_damage_marker(cache, monkeypatch):
+    (cache / gtfs.DAMAGED_MARKER).write_text("previous rollback incomplete\n")
+    full_download(monkeypatch)
+    real_replace = Path.replace
+
+    def failing_replace(self, target):
+        if self.name == "stops.txt" and self.parent.name.startswith(".gtfs-") and Path(target).parent == cache:
+            raise OSError("disk full")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+
+    assert not gtfs.download_gtfs_data()
+    assert (cache / "routes.txt").read_text() == "old routes"  # rollback itself succeeded
+    assert (cache / gtfs.DAMAGED_MARKER).exists()
+    assert gtfs._cache_state(cache) == (False, False)
+    assert not list(cache.glob(".rollback-*"))

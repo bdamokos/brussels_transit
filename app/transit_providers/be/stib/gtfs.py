@@ -170,6 +170,9 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
             # cleanup never deletes backups) exist before any live file changes.
             marker = gtfs_dir / DAMAGED_MARKER
             previous = gtfs_dir / f".rollback-{time.time_ns()}"
+            # A rollback restores whatever was live, so a cache that was already damaged
+            # stays damaged; only a successful publication clears the marker.
+            was_damaged = marker.exists()
             try:
                 previous.mkdir()
                 marker.write_text("STIB GTFS publication in progress or not rolled back\n")
@@ -196,7 +199,7 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
             except OSError:
                 logger.error("Could not publish the new STIB GTFS; restoring the previous feed")
                 if _restore_previous(gtfs_dir, previous, moved_aside, published):
-                    _finish_publication(marker, previous)
+                    _finish_publication(marker, previous, keep_marker=was_damaged)
                 else:
                     logger.error(
                         "STIB GTFS rollback incomplete; previous files kept in %s", previous.name
@@ -234,8 +237,10 @@ def _restore_previous(
     return ok
 
 
-def _finish_publication(marker: Path, previous: Path) -> None:
+def _finish_publication(marker: Path, previous: Path, keep_marker: bool = False) -> None:
     shutil.rmtree(previous, ignore_errors=True)
+    if keep_marker:
+        return
     try:
         marker.unlink(missing_ok=True)
     except OSError:
