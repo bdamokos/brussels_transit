@@ -15,6 +15,7 @@ import csv
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple, List, Any
 from .stop_coordinates import (
+    STOP_SUFFIXES,
     StopCoordinates,
     get_coordinates_from_gtfs,
     get_cached_coordinates as get_cached_gtfs_coordinates,
@@ -149,10 +150,9 @@ def get_stop_id_variants(stop_id: str) -> List[str]:
 
     # If the original ID has no suffix, try:
     # 1. Original ID (e.g., 5710)
-    # 2. ID with suffixes (e.g., 5710F, 5710G)
-    return [stop_id] + [
-        f"{base_id}{suffix}" for suffix in ["A", "B", "C", "D", "E", "F", "G", "H"]
-    ]
+    # 2. ID with suffixes (e.g., 5710F, 5710G). Not Z: what we find is kept, and a
+    #    temporary stop (1040Z) must not stand for 1040 after the works.
+    return [stop_id] + [f"{base_id}{suffix}" for suffix in STOP_SUFFIXES]
 
 
 def get_stop_info_from_gtfs(stop_id: str) -> Optional[StopInfo]:
@@ -476,24 +476,21 @@ def get_stop_names(stop_ids, preferred_language=None):
                     data = response.json()
 
                     # Process results
+                    results = {str(r["id"]): r for r in data["results"]}
                     found_stops = set()
-                    for result in data["results"]:
-                        stop_data = result
-                        stop_id = stop_data["id"]
-
-                        # Find original stop ID that matches this result
-                        original_stop_id = None
-                        for batch_stop_id in batch:
-                            if stop_id in get_stop_id_variants(batch_stop_id):
-                                original_stop_id = batch_stop_id
-                                break
-
-                        if not original_stop_id:
-                            logger.warning(
-                                f"Could not map result stop {stop_id} back to original stop ID"
-                            )
+                    for original_stop_id in batch:
+                        # The requested stop itself comes before its variants.
+                        stop_id = next(
+                            (
+                                variant
+                                for variant in get_stop_id_variants(original_stop_id)
+                                if variant in results
+                            ),
+                            None,
+                        )
+                        if stop_id is None:
                             continue
-
+                        stop_data = results[stop_id]
                         found_stops.add(original_stop_id)
 
                         # Extract coordinates
@@ -520,17 +517,18 @@ def get_stop_names(stop_ids, preferred_language=None):
                                 lat=coordinates["lat"],
                                 lon=coordinates["lon"],
                                 source="api",
-                                original_id=(
-                                    stop_id if stop_id != original_stop_id else None
-                                ),
                             )
                             gtfs_cache = get_cached_gtfs_coordinates()
-                            gtfs_cache[original_stop_id] = gtfs_coords
+                            # Under the stop they belong to: 1040 is not where 1040Z stands.
+                            gtfs_cache[stop_id] = gtfs_coords
                             cache_gtfs_coordinates(gtfs_cache)
 
                         # If we already have GTFS names, just update coordinates
                         if original_stop_id in cached_stops:
                             cached_stops[original_stop_id]["coordinates"] = coordinates
+                            cached_stops[original_stop_id].setdefault("_metadata", {})[
+                                "coordinates_source"
+                            ] = "api"
                             cached_stops[original_stop_id]["_failures"] = {
                                 "count": 0,
                                 "last_failure": None,
@@ -631,9 +629,19 @@ def get_stop_names(stop_ids, preferred_language=None):
             requested_language=preferred_language,
         )
 
+        coordinates = stop_data["coordinates"]
+        if stop_id.endswith("Z"):
+            # A temporary stop moves with the works; take its place from the current feed.
+            # Once it is gone from the feed, only the API's own data outlives it.
+            current = get_coordinates_from_gtfs(stop_id)
+            metadata = stop_data.get("_metadata", {})
+            from_gtfs = metadata.get("coordinates_source", metadata.get("source")) == "gtfs"
+            if current and (current.original_id is None or from_gtfs):
+                coordinates = {"lat": current.lat, "lon": current.lon}
+
         result[stop_id] = {
             "name": name_with_metadata,
-            "coordinates": stop_data["coordinates"],
+            "coordinates": coordinates,
             "_metadata": {
                 "language": _metadata["language"],
                 "source": stop_data.get("_metadata", {}).get("source", "fallback"),

@@ -32,7 +32,7 @@ GTFS_STATIC_FEED_URL = provider_config.get(
     "GTFS_STATIC_FEED_URL"
 ) or provider_config.get("GTFS_API_URL")
 GTFS_USED_FILES = provider_config.get("GTFS_USED_FILES")
-GTFS_CACHE_DURATION = provider_config.get("GTFS_CACHE_DURATION", 86400 * 30)
+GTFS_CACHE_DURATION = provider_config.get("GTFS_CACHE_DURATION", 86400)
 GTFS_REFRESH_RETRY_DELAY = 300
 GTFS_TIMEZONE = ZoneInfo("Europe/Brussels")
 VALIDITY_FILES = ("feed_info.txt", "calendar.txt", "calendar_dates.txt")
@@ -46,6 +46,11 @@ if GTFS_DIR is not None:
 
 def _required_gtfs_filenames() -> list[str]:
     return list(dict.fromkeys(["stops.txt", *(GTFS_USED_FILES or [])]))
+
+
+def _wanted_gtfs_filenames() -> set[str]:
+    """Files worth keeping: stop_times.txt alone is over 250 MB and STIB code never reads it."""
+    return set(_required_gtfs_filenames()).union(VALIDITY_FILES)
 
 
 def _trusted_download_netlocs() -> set[str]:
@@ -70,11 +75,12 @@ def _headers_for_file_url(file_url: str) -> dict:
 
 
 def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir) -> None:
-    """Extract ZIP members under dest_dir only (mitigates Zip Slip)."""
+    """Extract the wanted ZIP members under dest_dir only (mitigates Zip Slip)."""
     dest_root = Path(dest_dir).resolve()
+    wanted_files = _wanted_gtfs_filenames()
     for member in zf.infolist():
         name = member.filename
-        if name.endswith("/") or not name:
+        if name not in wanted_files:
             continue
         target = (dest_root / name).resolve()
         try:
@@ -89,7 +95,7 @@ def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir) -> None:
 
 def _download_via_ods_file_list(data: dict, dest_dir: Path) -> None:
     """Legacy: JSON listing of GTFS files (OpenDataSoft-style)."""
-    wanted_files = set(_required_gtfs_filenames()).union(VALIDITY_FILES)
+    wanted_files = _wanted_gtfs_filenames()
     files = data.get("results", [])
     for file_data in files:
         try:
@@ -161,9 +167,6 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
                 logger.error("New STIB GTFS is missing required data: %s", missing)
                 return False
 
-            downloaded_validity_files = {
-                name for name in VALIDITY_FILES if (staged / name).is_file()
-            }
             # Move each live file aside before publishing its replacement, so a failure
             # part-way through can put the previous feed back instead of leaving a mix.
             # The marker and the backup folder (outside the temporary directory, so its
@@ -195,12 +198,11 @@ def _download_gtfs_data(gtfs_dir: Path) -> bool:
                         moved_aside.append(path.name)
                     path.replace(target)
                     published.append(path.name)
-                for name in VALIDITY_FILES:
-                    # The last feed's validity metadata cannot describe the new feed.
-                    target = gtfs_dir / name
-                    if name not in downloaded_validity_files and target.exists():
-                        target.replace(previous / name)
-                        moved_aside.append(name)
+                for target in sorted(gtfs_dir.glob("*.txt")):
+                    # Files the new feed no longer has (e.g. calendar.txt) cannot describe it.
+                    if target.name not in published:
+                        target.replace(previous / target.name)
+                        moved_aside.append(target.name)
             except OSError:
                 logger.error("Could not publish the new STIB GTFS; restoring the previous feed")
                 if _restore_previous(gtfs_dir, previous, moved_aside, published):

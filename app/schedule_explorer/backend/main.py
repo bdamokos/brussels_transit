@@ -829,6 +829,19 @@ async def get_routes(
                     status_code=404, detail=f"Station {station_id} not found"
                 )
 
+        # A date inside the feed selects exactly that day's services: with dated trips, two
+        # Mondays can differ because of planned works. Other dates can only match by weekday.
+        service_ids = None
+        day_name = None
+        if date:
+            try:
+                target_date = datetime.strptime(date, "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid date format")
+            service_ids = feed.active_service_ids(target_date.date())
+            if service_ids is None:
+                day_name = target_date.strftime("%A").lower()
+
         # Find routes for all combinations
         all_routes = []
         for from_id in from_stations:
@@ -836,17 +849,13 @@ async def get_routes(
                 async with check_client_connected(
                     request, f"finding trips between {from_id} and {to_id}"
                 ):
-                    routes = feed.find_trips_between_stations(from_id, to_id)
+                    routes = feed.find_trips_between_stations(
+                        from_id, to_id, service_ids
+                    )
                     all_routes.extend(routes)
 
-        # Filter by date if provided
-        if date:
-            try:
-                target_date = datetime.strptime(date, "%Y-%m-%d")
-                day_name = target_date.strftime("%A").lower()
-                all_routes = [r for r in all_routes if day_name in r.service_days]
-            except ValueError:
-                raise HTTPException(status_code=400, detail="Invalid date format")
+        if day_name:
+            all_routes = [r for r in all_routes if day_name in r.service_days]
 
         # Convert to response format
         route_responses = []
@@ -1001,98 +1010,83 @@ async def get_station_routes(
 
         # Find all routes that serve any of these stops
         routes_info = []
-        seen_route_ids = set()
 
-        for route in feed.routes:
+        for route in feed.routes_serving(stop_ids_to_check):
             async with check_client_connected(
                 request, f"processing route {route.route_id}"
             ):
-                # Skip if we've already seen this route
-                if route.route_id in seen_route_ids:
-                    continue
-
-                # Check if any of our stops is served by this route
-                station_in_route = False
-                for stop in route.stops:
-                    if stop.stop.id in stop_ids_to_check:
-                        station_in_route = True
-                        break
-
-                if station_in_route:
-                    seen_route_ids.add(route.route_id)
-
-                    # Get stop names in the correct language
-                    stop_names = [
-                        (
-                            feed.get_stop_name(s.stop.id, language)
-                            if language != "default"
-                            else s.stop.name
-                        )
-                        for s in route.stops
-                    ]
-
-                    # Handle NaN values in route name and colors
-                    route_name = route.route_name
-                    if pd.isna(route_name):
-                        route_name = f"Route {route.route_id}"
-
-                    color = (
-                        route.color
-                        if hasattr(route, "color") and not pd.isna(route.color)
-                        else None
+                # Get stop names in the correct language
+                stop_names = [
+                    (
+                        feed.get_stop_name(s.stop.id, language)
+                        if language != "default"
+                        else s.stop.name
                     )
-                    text_color = (
-                        route.text_color
-                        if hasattr(route, "text_color")
-                        and not pd.isna(route.text_color)
-                        else None
-                    )
+                    for s in route.stops
+                ]
 
-                    routes_info.append(
-                        RouteInfo(
-                            route_id=route.route_id,
-                            route_name=route_name,
-                            short_name=(
-                                route.short_name
-                                if hasattr(route, "short_name")
-                                else None
-                            ),
-                            color=color,
-                            text_color=text_color,
-                            first_stop=stop_names[0],
-                            last_stop=stop_names[-1],
-                            stops=stop_names,
-                            headsign=route.stops[-1].stop.name,
-                            service_days=route.service_days,
-                            parent_station_id=parent_id,
-                            terminus_stop_id=route.stops[-1].stop.id,
-                            service_days_explicit=(
-                                route.service_days_explicit
-                                if hasattr(route, "service_days_explicit")
-                                else None
-                            ),
-                            calendar_dates_additions=(
-                                route.calendar_dates_additions
-                                if hasattr(route, "calendar_dates_additions")
-                                else None
-                            ),
-                            calendar_dates_removals=(
-                                route.calendar_dates_removals
-                                if hasattr(route, "calendar_dates_removals")
-                                else None
-                            ),
-                            valid_calendar_days=(
-                                route.valid_calendar_days
-                                if hasattr(route, "valid_calendar_days")
-                                else None
-                            ),
-                            service_calendar=(
-                                route.service_calendar
-                                if hasattr(route, "service_calendar")
-                                else None
-                            ),
-                        )
+                # Handle NaN values in route name and colors
+                route_name = route.route_name
+                if pd.isna(route_name):
+                    route_name = f"Route {route.route_id}"
+
+                color = (
+                    route.color
+                    if hasattr(route, "color") and not pd.isna(route.color)
+                    else None
+                )
+                text_color = (
+                    route.text_color
+                    if hasattr(route, "text_color")
+                    and not pd.isna(route.text_color)
+                    else None
+                )
+
+                routes_info.append(
+                    RouteInfo(
+                        route_id=route.route_id,
+                        route_name=route_name,
+                        short_name=(
+                            route.short_name
+                            if hasattr(route, "short_name")
+                            else None
+                        ),
+                        color=color,
+                        text_color=text_color,
+                        first_stop=stop_names[0],
+                        last_stop=stop_names[-1],
+                        stops=stop_names,
+                        headsign=route.stops[-1].stop.name,
+                        service_days=route.service_days,
+                        parent_station_id=parent_id,
+                        terminus_stop_id=route.stops[-1].stop.id,
+                        service_days_explicit=(
+                            route.service_days_explicit
+                            if hasattr(route, "service_days_explicit")
+                            else None
+                        ),
+                        calendar_dates_additions=(
+                            route.calendar_dates_additions
+                            if hasattr(route, "calendar_dates_additions")
+                            else None
+                        ),
+                        calendar_dates_removals=(
+                            route.calendar_dates_removals
+                            if hasattr(route, "calendar_dates_removals")
+                            else None
+                        ),
+                        valid_calendar_days=(
+                            route.valid_calendar_days
+                            if hasattr(route, "valid_calendar_days")
+                            else None
+                        ),
+                        service_calendar=(
+                            route.service_calendar
+                            if hasattr(route, "service_calendar")
+                            else None
+                        ),
                     )
+                )
 
         return routes_info
 
@@ -1371,7 +1365,12 @@ async def get_waiting_times_impl(
         try:
             if time_local:
                 # If time is provided, assume it's in local timezone
-                target_time = datetime.strptime(time_local, "%H:%M:%S").time()
+                reference = datetime.combine(
+                    datetime.now(
+                        ZoneInfo(agency_timezone) if feed.agencies else None
+                    ).date(),
+                    datetime.strptime(time_local, "%H:%M:%S").time(),
+                )
             elif time_utc:
                 # Use today's UTC date so the agency's DST offset is correct.
                 utc_timezone = ZoneInfo("UTC")
@@ -1380,16 +1379,27 @@ async def get_waiting_times_impl(
                     datetime.strptime(time_utc, "%H:%M:%S").time(),
                     tzinfo=utc_timezone,
                 )
-                target_time = utc_time.astimezone(ZoneInfo(agency_timezone)).time()
+                reference = utc_time.astimezone(ZoneInfo(agency_timezone))
             else:
                 # If no time provided, use current local time
-                target_time = datetime.now(ZoneInfo(agency_timezone)).time()
+                reference = datetime.now(ZoneInfo(agency_timezone))
         except ValueError:
             raise HTTPException(
                 status_code=400, detail="Invalid time format. Use HH:MM:SS"
             )
 
-        current_time = target_time.strftime("%H:%M:%S")
+        current_time = reference.strftime("%H:%M:%S")
+
+        # Only the reference day's services run, plus trips of the day before still out after
+        # midnight (GTFS times from 24:00:00). An expired feed keeps its whole timetable.
+        today = reference.date()
+        yesterday = today - timedelta(days=1)
+        if feed.active_service_ids(today) is None:
+            service_days = [(None, False)]
+        else:
+            service_days = [(today.isoformat(), False)]
+            if feed.active_service_ids(yesterday):
+                service_days.append((yesterday.isoformat(), True))
 
         # Initialize response structure with proper models
         next_arrivals: Dict[str, Dict[str, List[ArrivalInfo]]] = {}
@@ -1413,14 +1423,19 @@ async def get_waiting_times_impl(
                     continue
 
                 # Get all trips between our stop and the terminus
-                routes_response = await get_routes(
-                    request=request,  # Add the missing request parameter
-                    from_station=current_stop_id,
-                    to_station=route_info.terminus_stop_id,
-                    date=None,
-                    language="default",
-                    provider_id=provider_id,
-                )
+                scheduled_routes = []
+                for service_date, after_midnight in service_days:
+                    routes_response = await get_routes(
+                        request=request,  # Add the missing request parameter
+                        from_station=current_stop_id,
+                        to_station=route_info.terminus_stop_id,
+                        date=service_date,
+                        language="default",
+                        provider_id=provider_id,
+                    )
+                    scheduled_routes.extend(
+                        (route, after_midnight) for route in routes_response.routes
+                    )
 
                 # Initialize route in next_arrivals if needed
                 if route_info.route_id not in next_arrivals:
@@ -1435,7 +1450,7 @@ async def get_waiting_times_impl(
                     }
 
                 # Process each route's trips
-                for route in routes_response.routes:
+                for route, after_midnight in scheduled_routes:
                     # Get the first stop's arrival time (this is our stop)
                     first_stop = next(
                         (stop for stop in route.stops if stop.id == current_stop_id),
@@ -1443,6 +1458,15 @@ async def get_waiting_times_impl(
                     )
                     if not first_stop:
                         continue
+
+                    arrival_time = first_stop.arrival_time
+                    if after_midnight:
+                        hours, rest = arrival_time.split(":", 1)
+                        if int(hours) < 24:
+                            continue
+                        arrival_time = f"{int(hours) - 24:02}:{rest}"
+                        if arrival_time < current_time:
+                            continue
 
                     # Initialize headsign in next_arrivals if needed
                     headsign = route_info.last_stop
@@ -1455,7 +1479,7 @@ async def get_waiting_times_impl(
                             provider=provider.raw_id,
                             scheduled_time=first_stop.arrival_time,
                             scheduled_minutes=calculate_minutes_until(
-                                first_stop.arrival_time, current_time
+                                arrival_time, current_time
                             ),
                         )
                     )
@@ -1469,7 +1493,9 @@ async def get_waiting_times_impl(
                 # Deduplicate arrivals based on scheduled time
                 unique_arrivals = {}
                 for arrival in arrivals:
-                    unique_arrivals[arrival.scheduled_time] = arrival
+                    unique_arrivals[
+                        arrival.scheduled_time, arrival.scheduled_minutes
+                    ] = arrival
                 # Convert minutes string to integer for sorting (remove the ' character)
                 route_data[headsign] = sorted(
                     unique_arrivals.values(),
@@ -1752,95 +1778,80 @@ async def get_stops_in_bbox(
         for stop in paginated_stops:
             gtfs_stop = feed.stops[stop.id]
             routes_info = []
-            seen_route_ids = set()
 
-            for route in feed.routes:
-                # Skip if we've already seen this route
-                if route.route_id in seen_route_ids:
-                    continue
-
-                # Check if this stop is served by this route
-                station_in_route = False
-                for route_stop in route.stops:
-                    if route_stop.stop.id == stop.id:
-                        station_in_route = True
-                        break
-
-                if station_in_route:
-                    seen_route_ids.add(route.route_id)
-
-                    # Get stop names in the correct language
-                    stop_names = [
-                        (
-                            feed.get_stop_name(s.stop.id, language)
-                            if language != "default"
-                            else s.stop.name
-                        )
-                        for s in route.stops
-                    ]
-
-                    # Handle NaN values in route name and colors
-                    route_name = route.route_name
-                    if pd.isna(route_name):
-                        route_name = f"Route {route.route_id}"
-
-                    color = (
-                        route.color
-                        if hasattr(route, "color") and not pd.isna(route.color)
-                        else None
+            for route in feed.routes_serving([stop.id]):
+                # Get stop names in the correct language
+                stop_names = [
+                    (
+                        feed.get_stop_name(s.stop.id, language)
+                        if language != "default"
+                        else s.stop.name
                     )
-                    text_color = (
-                        route.text_color
-                        if hasattr(route, "text_color")
-                        and not pd.isna(route.text_color)
-                        else None
-                    )
+                    for s in route.stops
+                ]
 
-                    routes_info.append(
-                        RouteInfo(
-                            route_id=route.route_id,
-                            route_name=route_name,
-                            short_name=(
-                                route.short_name
-                                if hasattr(route, "short_name")
-                                else None
-                            ),
-                            color=color,
-                            text_color=text_color,
-                            first_stop=stop_names[0],
-                            last_stop=stop_names[-1],
-                            stops=stop_names,
-                            headsign=route.stops[-1].stop.name,
-                            service_days=route.service_days,
-                            parent_station_id=getattr(gtfs_stop, "parent_station", None),
-                            terminus_stop_id=route.stops[-1].stop.id,
-                            service_days_explicit=(
-                                route.service_days_explicit
-                                if hasattr(route, "service_days_explicit")
-                                else None
-                            ),
-                            calendar_dates_additions=(
-                                route.calendar_dates_additions
-                                if hasattr(route, "calendar_dates_additions")
-                                else None
-                            ),
-                            calendar_dates_removals=(
-                                route.calendar_dates_removals
-                                if hasattr(route, "calendar_dates_removals")
-                                else None
-                            ),
-                            valid_calendar_days=(
-                                route.valid_calendar_days
-                                if hasattr(route, "valid_calendar_days")
-                                else None
-                            ),
-                            service_calendar=(
-                                route.service_calendar
-                                if hasattr(route, "service_calendar")
-                                else None
-                            ),
-                        )
+                # Handle NaN values in route name and colors
+                route_name = route.route_name
+                if pd.isna(route_name):
+                    route_name = f"Route {route.route_id}"
+
+                color = (
+                    route.color
+                    if hasattr(route, "color") and not pd.isna(route.color)
+                    else None
+                )
+                text_color = (
+                    route.text_color
+                    if hasattr(route, "text_color")
+                    and not pd.isna(route.text_color)
+                    else None
+                )
+
+                routes_info.append(
+                    RouteInfo(
+                        route_id=route.route_id,
+                        route_name=route_name,
+                        short_name=(
+                            route.short_name
+                            if hasattr(route, "short_name")
+                            else None
+                        ),
+                        color=color,
+                        text_color=text_color,
+                        first_stop=stop_names[0],
+                        last_stop=stop_names[-1],
+                        stops=stop_names,
+                        headsign=route.stops[-1].stop.name,
+                        service_days=route.service_days,
+                        parent_station_id=getattr(gtfs_stop, "parent_station", None),
+                        terminus_stop_id=route.stops[-1].stop.id,
+                        service_days_explicit=(
+                            route.service_days_explicit
+                            if hasattr(route, "service_days_explicit")
+                            else None
+                        ),
+                        calendar_dates_additions=(
+                            route.calendar_dates_additions
+                            if hasattr(route, "calendar_dates_additions")
+                            else None
+                        ),
+                        calendar_dates_removals=(
+                            route.calendar_dates_removals
+                            if hasattr(route, "calendar_dates_removals")
+                            else None
+                        ),
+                        valid_calendar_days=(
+                            route.valid_calendar_days
+                            if hasattr(route, "valid_calendar_days")
+                            else None
+                        ),
+                        service_calendar=(
+                            route.service_calendar
+                            if hasattr(route, "service_calendar")
+                            else None
+                        ),
                     )
+                )
 
             stop.routes = routes_info
 
