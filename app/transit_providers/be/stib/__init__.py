@@ -25,7 +25,7 @@ from .api import (
 )
 
 import json
-from .stop_coordinates import get_stop_coordinates
+from .stop_coordinates import STOP_SUFFIXES, get_stop_coordinates
 from utils import get_client
 
 # Get logger
@@ -315,8 +315,8 @@ class StibProvider(TransitProvider):
                 if coords and coords.get("lat") and coords.get("lon"):
                     return {"coordinates": coords}
 
-            # If not found or coordinates are null, try appending letters A-G
-            for suffix in ["A", "B", "C", "D", "E", "F", "G"]:
+            # If not found or coordinates are null, try appending STIB's letters
+            for suffix in STOP_SUFFIXES:
                 modified_id = f"{stop_id}{suffix}"
                 if modified_id in stops_data:
                     coords = stops_data[modified_id].get("coordinates", None)

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timedelta
+from collections import Counter
+from datetime import date, datetime, timedelta
 from typing import List, Optional, Dict, Set, Callable
 import pandas as pd
 from pathlib import Path
@@ -22,6 +23,8 @@ def bytes_to_mb(bytes: int, precision: int = 2) -> int:
 
 
 logger = logging.getLogger("schedule_explorer.gtfs_loader")
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 def _optional_gtfs_id(value: str) -> Optional[str]:
@@ -818,13 +821,44 @@ class FlixbusFeed:
             return stop.translations[language]
         return stop.name
 
-    def find_trips_between_stations(self, start_id: str, end_id: str) -> List[Route]:
-        """Find all trips/services between two stations, including duplicates for different times."""
+    def active_service_ids(self, day: date) -> Optional[Set[str]]:
+        """Services running on a date, or None when the feed does not cover that date."""
+        covered = False
+        active = set()
+        for service_id, calendar in self.calendars.items():
+            if calendar.start_date.date() <= day <= calendar.end_date.date():
+                covered = True
+                if getattr(calendar, WEEKDAYS[day.weekday()]):
+                    active.add(service_id)
+        first = last = None
+        for exception in self.calendar_dates:
+            exception_day = exception.date.date()
+            if exception.exception_type == 1:
+                first = exception_day if first is None else min(first, exception_day)
+                last = exception_day if last is None else max(last, exception_day)
+            if exception_day == day:
+                if exception.exception_type == 1:
+                    active.add(exception.service_id)
+                else:
+                    active.discard(exception.service_id)
+        if not covered and (first is None or not first <= day <= last):
+            return None
+        return active
+
+    def find_trips_between_stations(
+        self, start_id: str, end_id: str, service_ids: Optional[Set[str]] = None
+    ) -> List[Route]:
+        """Find all trips/services between two stations, including duplicates for different times.
+
+        Pass service_ids to keep only the trips of those services (e.g. one date's).
+        """
         routes = []
 
         # Group trips by route_id to check all variants
         trips_by_route = {}
         for trip_id, trip in self.trips.items():
+            if service_ids is not None and trip.service_id not in service_ids:
+                continue
             if trip.route_id not in trips_by_route:
                 trips_by_route[trip.route_id] = []
             trips_by_route[trip.route_id].append(trip)
@@ -1157,8 +1191,8 @@ def load_translations(gtfs_dir: str) -> dict[str, dict[str, str]]:
     return translations
 
 
-# Rebuild caches written before identifier and parent-station preservation.
-CACHE_VERSION = "4.0.0.3"
+# Rebuild caches written before each direction used its most common stop pattern.
+CACHE_VERSION = "4.0.0.4"
 
 
 def serialize_gtfs_data(feed: "FlixbusFeed") -> bytes:
@@ -2072,8 +2106,17 @@ def load_feed(
 
         # Create a route object for each direction
         for direction, direction_trips in trips_by_direction.items():
-            # Use the first trip of this direction as a reference
-            reference_trip = direction_trips[0]
+            # The most common stop pattern stands for the direction: the first trip in the
+            # file can be a short run or a one-day diversion that skips most of the stops.
+            patterns = [
+                tuple(st["stop_id"] for st in stop_times_dict.get(trip.id, ()))
+                for trip in direction_trips
+            ]
+            pattern_counts = Counter(filter(None, patterns))
+            if not pattern_counts:
+                continue
+            common_pattern = pattern_counts.most_common(1)[0][0]
+            reference_trip = direction_trips[patterns.index(common_pattern)]
 
             # Get stop times for this trip
             stop_times = stop_times_dict.get(reference_trip.id, [])

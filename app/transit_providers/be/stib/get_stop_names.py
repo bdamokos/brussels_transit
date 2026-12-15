@@ -15,6 +15,7 @@ import csv
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple, List, Any
 from .stop_coordinates import (
+    STOP_SUFFIXES,
     StopCoordinates,
     get_coordinates_from_gtfs,
     get_cached_coordinates as get_cached_gtfs_coordinates,
@@ -150,9 +151,7 @@ def get_stop_id_variants(stop_id: str) -> List[str]:
     # If the original ID has no suffix, try:
     # 1. Original ID (e.g., 5710)
     # 2. ID with suffixes (e.g., 5710F, 5710G)
-    return [stop_id] + [
-        f"{base_id}{suffix}" for suffix in ["A", "B", "C", "D", "E", "F", "G", "H"]
-    ]
+    return [stop_id] + [f"{base_id}{suffix}" for suffix in STOP_SUFFIXES]
 
 
 def get_stop_info_from_gtfs(stop_id: str) -> Optional[StopInfo]:
@@ -477,7 +476,11 @@ def get_stop_names(stop_ids, preferred_language=None):
 
                     # Process results
                     found_stops = set()
-                    for result in data["results"]:
+                    # Temporary stops (Z) first, so a regular stop's data replaces theirs.
+                    for result in sorted(
+                        data["results"],
+                        key=lambda r: not str(r["id"]).endswith("Z"),
+                    ):
                         stop_data = result
                         stop_id = stop_data["id"]
 
@@ -520,12 +523,10 @@ def get_stop_names(stop_ids, preferred_language=None):
                                 lat=coordinates["lat"],
                                 lon=coordinates["lon"],
                                 source="api",
-                                original_id=(
-                                    stop_id if stop_id != original_stop_id else None
-                                ),
                             )
                             gtfs_cache = get_cached_gtfs_coordinates()
-                            gtfs_cache[original_stop_id] = gtfs_coords
+                            # Under the stop they belong to: 1040 is not where 1040Z stands.
+                            gtfs_cache[stop_id] = gtfs_coords
                             cache_gtfs_coordinates(gtfs_cache)
 
                         # If we already have GTFS names, just update coordinates
@@ -631,9 +632,16 @@ def get_stop_names(stop_ids, preferred_language=None):
             requested_language=preferred_language,
         )
 
+        coordinates = stop_data["coordinates"]
+        if stop_id.endswith("Z"):
+            # A temporary stop moves with the works; take its place from the current feed.
+            current = get_coordinates_from_gtfs(stop_id)
+            if current and current.original_id is None:
+                coordinates = {"lat": current.lat, "lon": current.lon}
+
         result[stop_id] = {
             "name": name_with_metadata,
-            "coordinates": stop_data["coordinates"],
+            "coordinates": coordinates,
             "_metadata": {
                 "language": _metadata["language"],
                 "source": stop_data.get("_metadata", {}).get("source", "fallback"),

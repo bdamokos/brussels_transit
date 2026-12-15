@@ -64,6 +64,7 @@ jobs:
             app/schedule_explorer/backend/test_bbox_regressions.py \
             app/schedule_explorer/backend/test_memory_regressions.py \
             app/schedule_explorer/backend/test_provider_refresh.py \
+            app/schedule_explorer/backend/test_dated_feed.py \
             app/schedule_explorer/backend/test_waiting_reference.py \
             app/schedule_explorer/backend/test_gtfs_precache.py \
             app/schedule_explorer/backend/test_gtfs_identifiers.py \

@@ -829,6 +829,19 @@ async def get_routes(
                     status_code=404, detail=f"Station {station_id} not found"
                 )
 
+        # A date inside the feed selects exactly that day's services: with dated trips, two
+        # Mondays can differ because of planned works. Other dates can only match by weekday.
+        service_ids = None
+        day_name = None
+        if date:
+            try:
+                target_date = datetime.strptime(date, "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid date format")
+            service_ids = feed.active_service_ids(target_date.date())
+            if service_ids is None:
+                day_name = target_date.strftime("%A").lower()
+
         # Find routes for all combinations
         all_routes = []
         for from_id in from_stations:
@@ -836,17 +849,13 @@ async def get_routes(
                 async with check_client_connected(
                     request, f"finding trips between {from_id} and {to_id}"
                 ):
-                    routes = feed.find_trips_between_stations(from_id, to_id)
+                    routes = feed.find_trips_between_stations(
+                        from_id, to_id, service_ids
+                    )
                     all_routes.extend(routes)
 
-        # Filter by date if provided
-        if date:
-            try:
-                target_date = datetime.strptime(date, "%Y-%m-%d")
-                day_name = target_date.strftime("%A").lower()
-                all_routes = [r for r in all_routes if day_name in r.service_days]
-            except ValueError:
-                raise HTTPException(status_code=400, detail="Invalid date format")
+        if day_name:
+            all_routes = [r for r in all_routes if day_name in r.service_days]
 
         # Convert to response format
         route_responses = []
@@ -1391,6 +1400,19 @@ async def get_waiting_times_impl(
 
         current_time = target_time.strftime("%H:%M:%S")
 
+        # Only today's services run now, plus yesterday's trips still out after midnight
+        # (GTFS times from 24:00:00). An expired feed keeps showing its whole timetable.
+        today = datetime.now(
+            ZoneInfo(agency_timezone) if feed.agencies else None
+        ).date()
+        yesterday = today - timedelta(days=1)
+        if feed.active_service_ids(today) is None:
+            service_days = [(None, False)]
+        else:
+            service_days = [(today.isoformat(), False)]
+            if feed.active_service_ids(yesterday):
+                service_days.append((yesterday.isoformat(), True))
+
         # Initialize response structure with proper models
         next_arrivals: Dict[str, Dict[str, List[ArrivalInfo]]] = {}
 
@@ -1413,14 +1435,19 @@ async def get_waiting_times_impl(
                     continue
 
                 # Get all trips between our stop and the terminus
-                routes_response = await get_routes(
-                    request=request,  # Add the missing request parameter
-                    from_station=current_stop_id,
-                    to_station=route_info.terminus_stop_id,
-                    date=None,
-                    language="default",
-                    provider_id=provider_id,
-                )
+                scheduled_routes = []
+                for service_date, after_midnight in service_days:
+                    routes_response = await get_routes(
+                        request=request,  # Add the missing request parameter
+                        from_station=current_stop_id,
+                        to_station=route_info.terminus_stop_id,
+                        date=service_date,
+                        language="default",
+                        provider_id=provider_id,
+                    )
+                    scheduled_routes.extend(
+                        (route, after_midnight) for route in routes_response.routes
+                    )
 
                 # Initialize route in next_arrivals if needed
                 if route_info.route_id not in next_arrivals:
@@ -1435,7 +1462,7 @@ async def get_waiting_times_impl(
                     }
 
                 # Process each route's trips
-                for route in routes_response.routes:
+                for route, after_midnight in scheduled_routes:
                     # Get the first stop's arrival time (this is our stop)
                     first_stop = next(
                         (stop for stop in route.stops if stop.id == current_stop_id),
@@ -1443,6 +1470,15 @@ async def get_waiting_times_impl(
                     )
                     if not first_stop:
                         continue
+
+                    arrival_time = first_stop.arrival_time
+                    if after_midnight:
+                        hours, rest = arrival_time.split(":", 1)
+                        if int(hours) < 24:
+                            continue
+                        arrival_time = f"{int(hours) - 24:02}:{rest}"
+                        if arrival_time < current_time:
+                            continue
 
                     # Initialize headsign in next_arrivals if needed
                     headsign = route_info.last_stop
@@ -1455,7 +1491,7 @@ async def get_waiting_times_impl(
                             provider=provider.raw_id,
                             scheduled_time=first_stop.arrival_time,
                             scheduled_minutes=calculate_minutes_until(
-                                first_stop.arrival_time, current_time
+                                arrival_time, current_time
                             ),
                         )
                     )
@@ -1469,7 +1505,9 @@ async def get_waiting_times_impl(
                 # Deduplicate arrivals based on scheduled time
                 unique_arrivals = {}
                 for arrival in arrivals:
-                    unique_arrivals[arrival.scheduled_time] = arrival
+                    unique_arrivals[
+                        arrival.scheduled_time, arrival.scheduled_minutes
+                    ] = arrival
                 # Convert minutes string to integer for sorting (remove the ' character)
                 route_data[headsign] = sorted(
                     unique_arrivals.values(),

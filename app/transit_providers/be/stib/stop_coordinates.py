@@ -15,7 +15,7 @@ handle these suffixes differently:
 
 This module handles both formats by:
 1. First trying the exact stop ID as provided
-2. If not found and the ID has no suffix, trying common suffixes (F, G)
+2. If not found and the ID has no suffix, trying common suffixes (F, G), then Z
 3. If not found and the ID has a suffix, trying the base ID without suffix
 
 When a different stop ID format is used than what was provided, a warning is
@@ -40,8 +40,9 @@ CACHE_DIR = provider_config.get('CACHE_DIR')
 GTFS_DIR = provider_config.get('GTFS_DIR')
 STOPS_CACHE_FILE = CACHE_DIR / 'stops_gtfs.json'
 
-# Common stop ID suffixes used by STIB
-STOP_SUFFIXES = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
+# Common stop ID suffixes used by STIB. Z marks a temporary stop during works (e.g. 1040Z),
+# which can stand elsewhere, so it is only the last resort for a plain ID.
+STOP_SUFFIXES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'Z']
 
 @dataclass
 class StopCoordinates:
@@ -85,10 +86,19 @@ def get_stop_id_variants(stop_id: str) -> List[str]:
     return [stop_id] + [f"{base_id}{suffix}" for suffix in STOP_SUFFIXES]
 
 def get_cached_coordinates() -> Dict[str, StopCoordinates]:
-    """Get cached stop coordinates."""
+    """Get cached stop coordinates, without GTFS ones older than the current feed.
+
+    Temporary stops appear, move and disappear with each daily feed. Coordinates from
+    the API are kept: those stops are missing from the feed.
+    """
     try:
         if not STOPS_CACHE_FILE.exists():
             return {}
+        stops_file = GTFS_DIR / 'stops.txt'
+        outdated = (
+            stops_file.exists()
+            and stops_file.stat().st_mtime_ns > STOPS_CACHE_FILE.stat().st_mtime_ns
+        )
             
         with open(STOPS_CACHE_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
@@ -96,6 +106,7 @@ def get_cached_coordinates() -> Dict[str, StopCoordinates]:
                 return {
                     stop_id: StopCoordinates(**coords)
                     for stop_id, coords in data.items()
+                    if not (outdated and coords.get('source') == 'gtfs')
                 }
             else:
                 logger.warning(f"Stops cache file {STOPS_CACHE_FILE} is empty")
@@ -130,22 +141,13 @@ def get_coordinates_from_gtfs(stop_id: str) -> Optional[StopCoordinates]:
             logger.error("Could not ensure GTFS data")
             return None
             
+        stops = ingest_gtfs_stops(GTFS_DIR)
+        if not stops:
+            logger.error(f"Could not load stops from GTFS directory {GTFS_DIR}")
+            return None
+
         # Try all stop ID variants
         for variant_id in get_stop_id_variants(stop_id):
-            # Load stops from GTFS
-            stops = ingest_gtfs_stops(GTFS_DIR)
-            if not stops:
-                logger.error("Could not load stops from GTFS")
-                import os
-                logger.debug(f"Current directory: {os.getcwd()}")
-                logger.debug(f"GTFS directory: {GTFS_DIR}")
-                if os.path.exists(GTFS_DIR):
-                    logger.debug(f"GTFS directory contents: {os.listdir(GTFS_DIR)}")
-                else:
-                    logger.debug("GTFS directory does not exist")
-                return None
-            
-            # Get stop coordinates
             stop = stops.get(variant_id)
             if stop:
                 coords = StopCoordinates(
@@ -188,6 +190,9 @@ def get_stop_coordinates(stop_id: str, api_coordinates: Optional[Tuple[float, fl
         }
     }
     
+    # Cached coordinates must not stop the daily feed from being refreshed.
+    ensure_gtfs_data()
+
     # Try all stop ID variants
     for variant_id in get_stop_id_variants(stop_id):
         # 1. Check cache first

@@ -60,7 +60,8 @@ DEFAULT_CONFIG = {
     "STOPS_CACHE_FILE": PROJECT_ROOT / "cache" / "stib" / "stops.json",
     "CACHE_DURATION": timedelta(days=30),
     "RATE_LIMIT_DELAY": 0.5,  # seconds between API calls
-    "GTFS_CACHE_DURATION": 86400 * 30,  # 30 days in seconds
+    # STIB regenerates its static GTFS daily, with planned works for the next 14 days.
+    "GTFS_CACHE_DURATION": 86400,  # 1 day in seconds
     "GTFS_USED_FILES": [
         "stops.txt",
         "routes.txt",
