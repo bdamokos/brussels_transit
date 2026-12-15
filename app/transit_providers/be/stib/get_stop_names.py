@@ -526,6 +526,9 @@ def get_stop_names(stop_ids, preferred_language=None):
                         # If we already have GTFS names, just update coordinates
                         if original_stop_id in cached_stops:
                             cached_stops[original_stop_id]["coordinates"] = coordinates
+                            cached_stops[original_stop_id].setdefault("_metadata", {})[
+                                "coordinates_source"
+                            ] = "api"
                             cached_stops[original_stop_id]["_failures"] = {
                                 "count": 0,
                                 "last_failure": None,
@@ -631,7 +634,8 @@ def get_stop_names(stop_ids, preferred_language=None):
             # A temporary stop moves with the works; take its place from the current feed.
             # Once it is gone from the feed, only the API's own data outlives it.
             current = get_coordinates_from_gtfs(stop_id)
-            from_gtfs = stop_data.get("_metadata", {}).get("source") == "gtfs"
+            metadata = stop_data.get("_metadata", {})
+            from_gtfs = metadata.get("coordinates_source", metadata.get("source")) == "gtfs"
             if current and (current.original_id is None or from_gtfs):
                 coordinates = {"lat": current.lat, "lon": current.lon}
 

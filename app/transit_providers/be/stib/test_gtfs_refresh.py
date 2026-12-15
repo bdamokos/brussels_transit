@@ -504,6 +504,19 @@ def test_name_lookup_drops_position_of_temporary_stop_gone_from_the_feed(coordin
     assert stop["coordinates"] == {"lat": 50.1, "lon": 4.1}
 
 
+def test_api_position_outlives_the_feed_also_with_names_from_gtfs(coordinates, stop_api):
+    coordinates("1040,REGULAR,50.1,4.1")
+    stop_api(("1040Z", "Temporary", 50.2, 4.2))
+    get_stop_names.cached_stops["1040Z"] = {
+        "names": {"fr": "Arret", "nl": "Arret"},
+        "coordinates": {"lat": None, "lon": None},
+        "_metadata": {"source": "gtfs"},
+    }
+    stop = get_stop_names.get_stop_names(["1040Z"])["1040Z"]
+    assert stop["name"] == "Arret"
+    assert stop["coordinates"] == {"lat": 50.2, "lon": 4.2}
+
+
 def test_coordinates_endpoint_prefers_the_regular_stop(coordinates, stop_api):
     coordinates("1040Z,TEMPORARY,50.2,4.2")
     names_cache = get_stop_names.STOPS_CACHE_FILE
