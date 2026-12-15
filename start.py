@@ -21,6 +21,10 @@ def get_process_env():
 
 print("Python path:", sys.path)  # Debug print
 
+def skip_schedule_explorer():
+    """Whether to run the main app without the Schedule Explorer"""
+    return os.getenv("SKIP_SCHEDULE_EXPLORER", "").strip().lower() in ("1", "true", "yes")
+
 def run_apps():
     """Run all applications and handle their lifecycle"""
     print("Starting all components...")
@@ -44,55 +48,58 @@ def run_apps():
         processes.append(("Legacy app (port 5001)", legacy_process))
         print("Legacy app started on port 5001")
 
-        # Schedule Explorer frontend
-        frontend_dir = Path(__file__).parent / "app" / "schedule_explorer" / "frontend"
-        frontend_process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "uvicorn",
-                "schedule_explorer.frontend.static:app",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "8080",
-                "--workers",
-                "1",
-                "--timeout-keep-alive",
-                "30",
-            ],
-            cwd=app_dir,
-            env=get_process_env()
-        )
-        processes.append(("Schedule Explorer frontend (port 8080)", frontend_process))
-        print("Schedule Explorer frontend started on port 8080")
+        if skip_schedule_explorer():
+            print("Schedule Explorer disabled by SKIP_SCHEDULE_EXPLORER")
+        else:
+            # Schedule Explorer frontend
+            frontend_dir = Path(__file__).parent / "app" / "schedule_explorer" / "frontend"
+            frontend_process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "schedule_explorer.frontend.static:app",
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    "8080",
+                    "--workers",
+                    "1",
+                    "--timeout-keep-alive",
+                    "30",
+                ],
+                cwd=app_dir,
+                env=get_process_env()
+            )
+            processes.append(("Schedule Explorer frontend (port 8080)", frontend_process))
+            print("Schedule Explorer frontend started on port 8080")
 
-        # Schedule Explorer backend
-        backend_dir = Path(__file__).parent / "app" / "schedule_explorer"
-        backend_process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "uvicorn",
-                "backend.main:app",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "8000",
-                "--workers",
-                "2",
-                "--timeout-keep-alive",
-                "300",
-                "--lifespan",
-                "on",
-            ],
-            cwd=backend_dir,
-            env=get_process_env()
-        )
-        processes.append(("Schedule Explorer backend (port 8000)", backend_process))
-        print(
-            "Schedule Explorer backend started on port 8000 (accessible from outside)"
-        )
+            # Schedule Explorer backend
+            backend_dir = Path(__file__).parent / "app" / "schedule_explorer"
+            backend_process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "backend.main:app",
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    "8000",
+                    "--workers",
+                    "2",
+                    "--timeout-keep-alive",
+                    "300",
+                    "--lifespan",
+                    "on",
+                ],
+                cwd=backend_dir,
+                env=get_process_env()
+            )
+            processes.append(("Schedule Explorer backend (port 8000)", backend_process))
+            print(
+                "Schedule Explorer backend started on port 8000 (accessible from outside)"
+            )
 
         # Wait for processes and handle their exit
         while True:

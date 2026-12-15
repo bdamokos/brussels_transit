@@ -91,6 +91,8 @@ This will start:
 - Schedule Explorer frontend on http://localhost:8080 (GTFS schedule explorer - allows loading the GTFS data of all providers who are in the Mobility Database and do not require specific authentication)
 - Schedule Explorer backend on http://localhost:8000 (GTFS schedule explorer API)
 
+Set `SKIP_SCHEDULE_EXPLORER=true` to start only the waiting time dashboard and its API on port 5001.
+
 To stop all components, press Ctrl+C.
 
 Alternatively, you can run individual components:
