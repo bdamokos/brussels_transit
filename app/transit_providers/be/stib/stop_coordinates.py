@@ -40,9 +40,14 @@ CACHE_DIR = provider_config.get('CACHE_DIR')
 GTFS_DIR = provider_config.get('GTFS_DIR')
 STOPS_CACHE_FILE = CACHE_DIR / 'stops_gtfs.json'
 
-# Common stop ID suffixes used by STIB. Z marks a temporary stop during works (e.g. 1040Z),
-# which can stand elsewhere, so it is only the last resort for a plain ID.
-STOP_SUFFIXES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'Z']
+# Common stop ID suffixes used by STIB
+STOP_SUFFIXES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H']
+# A temporary stop during works (e.g. 1040Z). It can stand elsewhere, so it is only the
+# last resort for a plain ID, and only as long as the current feed has it.
+TEMPORARY_SUFFIX = 'Z'
+
+# Version of stops.txt and its stops, see get_feed_stops
+_feed_stops: Tuple[Any, Dict[str, Stop]] = (None, {})
 
 @dataclass
 class StopCoordinates:
@@ -83,30 +88,25 @@ def get_stop_id_variants(stop_id: str) -> List[str]:
     # If the original ID has no suffix, try:
     # 1. Original ID (e.g., 5710)
     # 2. ID with suffixes (e.g., 5710F, 5710G)
-    return [stop_id] + [f"{base_id}{suffix}" for suffix in STOP_SUFFIXES]
+    return [stop_id] + [f"{base_id}{suffix}" for suffix in [*STOP_SUFFIXES, TEMPORARY_SUFFIX]]
 
 def get_cached_coordinates() -> Dict[str, StopCoordinates]:
-    """Get cached stop coordinates, without GTFS ones older than the current feed.
+    """Get cached stop coordinates from the API.
 
-    Temporary stops appear, move and disappear with each daily feed. Coordinates from
-    the API are kept: those stops are missing from the feed.
+    GTFS coordinates always come from the current feed: temporary stops appear, move and
+    disappear with each daily version. Entries an earlier release cached are ignored.
     """
     try:
         if not STOPS_CACHE_FILE.exists():
             return {}
-        stops_file = GTFS_DIR / 'stops.txt'
-        outdated = (
-            stops_file.exists()
-            and stops_file.stat().st_mtime_ns > STOPS_CACHE_FILE.stat().st_mtime_ns
-        )
-            
+
         with open(STOPS_CACHE_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
             if data:
                 return {
                     stop_id: StopCoordinates(**coords)
                     for stop_id, coords in data.items()
-                    if not (outdated and coords.get('source') == 'gtfs')
+                    if coords.get('source') != 'gtfs'
                 }
             else:
                 logger.warning(f"Stops cache file {STOPS_CACHE_FILE} is empty")
@@ -133,41 +133,43 @@ def cache_coordinates(coordinates: Dict[str, StopCoordinates]) -> None:
     except Exception as e:
         logger.error(f"Error caching coordinates: {e}")
 
+def get_feed_stops() -> Dict[str, Stop]:
+    """Get the stops of the current feed, reading stops.txt again only when it changed."""
+    global _feed_stops
+    if not ensure_gtfs_data():
+        logger.error("Could not ensure GTFS data")
+        return {}
+    # Taken before reading: a feed published meanwhile is then read on the next call.
+    stat = (GTFS_DIR / 'stops.txt').stat()
+    version = (GTFS_DIR, stat.st_mtime_ns, stat.st_ino, stat.st_size)
+    if _feed_stops[0] != version:
+        _feed_stops = (version, ingest_gtfs_stops(GTFS_DIR))
+    return _feed_stops[1]
+
 def get_coordinates_from_gtfs(stop_id: str) -> Optional[StopCoordinates]:
     """Get stop coordinates from GTFS data."""
     try:
-        # Ensure GTFS data is available
-        if not ensure_gtfs_data():
-            logger.error("Could not ensure GTFS data")
-            return None
-            
-        stops = ingest_gtfs_stops(GTFS_DIR)
-        if not stops:
-            logger.error(f"Could not load stops from GTFS directory {GTFS_DIR}")
-            return None
-
-        # Try all stop ID variants
+        stops = get_feed_stops()
         for variant_id in get_stop_id_variants(stop_id):
             stop = stops.get(variant_id)
             if stop:
-                coords = StopCoordinates(
+                logger.debug(f"Found coordinates in GTFS for stop variant {variant_id}")
+                return StopCoordinates(
                     lat=stop.lat,
                     lon=stop.lon,
                     source='gtfs',
                     original_id=variant_id if variant_id != stop_id else None
                 )
-                logger.debug(f"Found coordinates in GTFS for stop variant {variant_id}")
-                return coords
-        
+
         logger.warning(f"Stop {stop_id} and variants not found in GTFS data")
         return None
-            
+
     except Exception as e:
         logger.error(f"Error getting coordinates from GTFS: {e}")
         return None
 
 def get_stop_coordinates(stop_id: str, api_coordinates: Optional[Tuple[float, float]] = None) -> Dict[str, Any]:
-    """Get stop coordinates with cache-first, GTFS-second, API-last approach.
+    """Get stop coordinates with GTFS-first, cached-API-second, API-last approach.
     
     Args:
         stop_id: The stop ID to get coordinates for
@@ -177,7 +179,7 @@ def get_stop_coordinates(stop_id: str, api_coordinates: Optional[Tuple[float, fl
         Dictionary with:
         - coordinates: Dict with 'lat' and 'lon' keys, or None if not found
         - metadata: Dict with additional information:
-            - source: Where the coordinates came from ('cache', 'gtfs', 'api')
+            - source: Where the coordinates came from ('gtfs', 'cache_api', 'api')
             - original_id: If coordinates came from a different stop ID variant
             - warning: Any warnings about stop ID format
     """
@@ -190,37 +192,26 @@ def get_stop_coordinates(stop_id: str, api_coordinates: Optional[Tuple[float, fl
         }
     }
     
-    # Cached coordinates must not stop the daily feed from being refreshed.
-    ensure_gtfs_data()
+    try:
+        stops = get_feed_stops()
+    except Exception as e:
+        logger.error(f"Error loading GTFS stops: {e}")
+        stops = {}
+    cache = get_cached_coordinates()
 
-    # Try all stop ID variants
+    # For each stop ID variant, the current feed first, then what the API told us earlier
     for variant_id in get_stop_id_variants(stop_id):
-        # 1. Check cache first
-        cached = get_cached_coordinates().get(variant_id)
-        if cached:
-            logger.debug(f"Using cached coordinates for stop variant {variant_id} (source: {cached.source})")
-            result['coordinates'] = {'lat': cached.lat, 'lon': cached.lon}
+        found = stops.get(variant_id) or cache.get(variant_id)
+        if found:
+            source = 'gtfs' if variant_id in stops else f'cache_{found.source}'
+            logger.debug(f"Using coordinates of stop variant {variant_id} (source: {source})")
+            result['coordinates'] = {'lat': found.lat, 'lon': found.lon}
             result['metadata'].update({
-                'source': f'cache_{cached.source}',
-                'original_id': cached.original_id or variant_id if variant_id != stop_id else None
+                'source': source,
+                'original_id': variant_id if variant_id != stop_id else None
             })
             break
-    
-        # 2. Try GTFS data
-        gtfs_coordinates = get_coordinates_from_gtfs(variant_id)
-        if gtfs_coordinates:
-            logger.debug(f"Found coordinates in GTFS for stop variant {variant_id}")
-            result['coordinates'] = {'lat': gtfs_coordinates.lat, 'lon': gtfs_coordinates.lon}
-            result['metadata'].update({
-                'source': 'gtfs',
-                'original_id': gtfs_coordinates.original_id or variant_id if variant_id != stop_id else None
-            })
-            # Cache the coordinates
-            cache = get_cached_coordinates()
-            cache[variant_id] = gtfs_coordinates
-            cache_coordinates(cache)
-            break
-    
+
     # 3. Finally, try API coordinates
     if not result['coordinates'] and api_coordinates and all(c is not None for c in api_coordinates):
         logger.debug(f"Using API coordinates for stop {stop_id}")
@@ -232,7 +223,6 @@ def get_stop_coordinates(stop_id: str, api_coordinates: Optional[Tuple[float, fl
         result['coordinates'] = {'lat': coordinates.lat, 'lon': coordinates.lon}
         result['metadata']['source'] = 'api'
         # Cache the coordinates
-        cache = get_cached_coordinates()
         cache[stop_id] = coordinates
         cache_coordinates(cache)
     

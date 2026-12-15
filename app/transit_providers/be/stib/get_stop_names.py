@@ -150,7 +150,8 @@ def get_stop_id_variants(stop_id: str) -> List[str]:
 
     # If the original ID has no suffix, try:
     # 1. Original ID (e.g., 5710)
-    # 2. ID with suffixes (e.g., 5710F, 5710G)
+    # 2. ID with suffixes (e.g., 5710F, 5710G). Not Z: what we find is kept, and a
+    #    temporary stop (1040Z) must not stand for 1040 after the works.
     return [stop_id] + [f"{base_id}{suffix}" for suffix in STOP_SUFFIXES]
 
 
@@ -475,28 +476,21 @@ def get_stop_names(stop_ids, preferred_language=None):
                     data = response.json()
 
                     # Process results
+                    results = {str(r["id"]): r for r in data["results"]}
                     found_stops = set()
-                    # Temporary stops (Z) first, so a regular stop's data replaces theirs.
-                    for result in sorted(
-                        data["results"],
-                        key=lambda r: not str(r["id"]).endswith("Z"),
-                    ):
-                        stop_data = result
-                        stop_id = stop_data["id"]
-
-                        # Find original stop ID that matches this result
-                        original_stop_id = None
-                        for batch_stop_id in batch:
-                            if stop_id in get_stop_id_variants(batch_stop_id):
-                                original_stop_id = batch_stop_id
-                                break
-
-                        if not original_stop_id:
-                            logger.warning(
-                                f"Could not map result stop {stop_id} back to original stop ID"
-                            )
+                    for original_stop_id in batch:
+                        # The requested stop itself comes before its variants.
+                        stop_id = next(
+                            (
+                                variant
+                                for variant in get_stop_id_variants(original_stop_id)
+                                if variant in results
+                            ),
+                            None,
+                        )
+                        if stop_id is None:
                             continue
-
+                        stop_data = results[stop_id]
                         found_stops.add(original_stop_id)
 
                         # Extract coordinates
@@ -635,8 +629,10 @@ def get_stop_names(stop_ids, preferred_language=None):
         coordinates = stop_data["coordinates"]
         if stop_id.endswith("Z"):
             # A temporary stop moves with the works; take its place from the current feed.
+            # Once it is gone from the feed, only the API's own data outlives it.
             current = get_coordinates_from_gtfs(stop_id)
-            if current and current.original_id is None:
+            from_gtfs = stop_data.get("_metadata", {}).get("source") == "gtfs"
+            if current and (current.original_id is None or from_gtfs):
                 coordinates = {"lat": current.lat, "lon": current.lon}
 
         result[stop_id] = {

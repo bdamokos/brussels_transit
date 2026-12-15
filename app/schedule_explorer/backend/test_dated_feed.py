@@ -2,6 +2,7 @@
 
 from datetime import date, datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -57,6 +58,24 @@ def trip_ids(client, day):
     return {route["trip_id"] for route in response.json()["routes"]}
 
 
+def arrivals(client, monkeypatch, now, stop_id, **params):
+    """Waiting times of the line at a stop, with the Brussels clock at `now`."""
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            local = datetime.fromisoformat(now).replace(tzinfo=ZoneInfo("Europe/Brussels"))
+            return local.astimezone(tz) if tz else local.replace(tzinfo=None)
+
+    monkeypatch.setattr(main, "datetime", FrozenDatetime)
+    response = client.get(
+        "/api/stib/waiting_times", params={"stop_id": stop_id, "limit": 5, **params}
+    )
+    assert response.status_code == 200, response.text
+    found = response.json()["stops_data"][stop_id]["lines"]["R"]["Stop C"]
+    return [(a["scheduled_time"], a["scheduled_minutes"]) for a in found]
+
+
 def test_date_selects_that_day_and_not_the_same_weekday(client):
     assert trip_ids(client, "2027-01-18") == {f"1{MONDAY}", f"2{MONDAY}"}
     assert trip_ids(client, "2027-01-25") == {f"1{NEXT_MONDAY}", f"2{NEXT_MONDAY}"}
@@ -94,13 +113,17 @@ def test_direction_uses_most_common_pattern_not_the_diverted_first_trip(client):
     ],
 )
 def test_waiting_times_only_use_services_running_now(client, monkeypatch, now, expected):
-    class FrozenDatetime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime.fromisoformat(now).replace(tzinfo=tz)
+    assert arrivals(client, monkeypatch, now, "A") == expected
 
-    monkeypatch.setattr(main, "datetime", FrozenDatetime)
-    response = client.get("/api/stib/waiting_times", params={"stop_id": "A", "limit": 5})
-    assert response.status_code == 200, response.text
-    arrivals = response.json()["stops_data"]["A"]["lines"]["R"]["Stop C"]
-    assert [(a["scheduled_time"], a["scheduled_minutes"]) for a in arrivals] == expected
+
+def test_stop_only_served_by_a_diversion_has_waiting_times(client, monkeypatch):
+    assert arrivals(client, monkeypatch, "2027-01-18T07:55:00", "Z") == [
+        ("08:01:00", "6'"), ("24:06:00", "971'")
+    ]
+
+
+def test_utc_reference_time_selects_its_own_local_date(client, monkeypatch):
+    # Just after midnight in Brussels it is still the 18th in UTC, so 06:55 UTC is that morning.
+    assert arrivals(client, monkeypatch, "2027-01-19T00:01:00", "A", time_utc="06:55:00") == [
+        ("08:00:00", "5'"), ("24:05:00", "970'")
+    ]

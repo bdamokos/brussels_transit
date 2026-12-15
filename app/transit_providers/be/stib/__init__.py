@@ -309,8 +309,9 @@ class StibProvider(TransitProvider):
                 )
                 return {"coordinates": None}
 
-            # First try the original stop ID
-            if stop_id in stops_data:
+            # First try the original stop ID. A temporary stop (Z) moves with the works:
+            # get_stop_names below takes its place from the current feed.
+            if stop_id in stops_data and not stop_id.endswith("Z"):
                 coords = stops_data[stop_id].get("coordinates", None)
                 if coords and coords.get("lat") and coords.get("lon"):
                     return {"coordinates": coords}
@@ -335,6 +336,11 @@ class StibProvider(TransitProvider):
                 coords = stop_data[stop_id].get("coordinates", None)
                 if coords and coords.get("lat") and coords.get("lon"):
                     return {"coordinates": coords}
+
+            # Last resort: the current feed, where only a temporary stop may be left
+            coords = get_stop_coordinates(stop_id)["coordinates"]
+            if coords:
+                return {"coordinates": coords}
 
             logger.warning(
                 f"No coordinates found for stop {stop_id} (including letter suffixes)"

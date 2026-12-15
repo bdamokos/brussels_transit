@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import os
 import threading
 import time
@@ -13,7 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from . import api, get_stop_names, gtfs, stop_coordinates
+from . import StibProvider, api, get_stop_names, gtfs, stop_coordinates
 
 STOPS_HEADER = "stop_id,stop_name,stop_lat,stop_lon\n"
 OLD_STOPS = STOPS_HEADER + "old,Old stop,50,4\n"
@@ -414,24 +415,109 @@ def test_temporary_stop_follows_the_current_feed(coordinates):
     assert lookup("1040Z") == {"lat": 50.1, "lon": 4.1}
 
 
-def test_api_data_of_regular_stop_does_not_move_temporary_stop(coordinates, monkeypatch):
-    coordinates("1040,REGULAR,50.1,4.1", "1040Z,REGULAR,50.2,4.2")
+def test_feed_published_during_a_lookup_is_used_by_the_next(coordinates, monkeypatch):
+    coordinates("1040Z,Temporary,50.2,4.2")
+    read = stop_coordinates.ingest_gtfs_stops
+
+    def overtaken(path):
+        stops = read(path)
+        coordinates("1040Z,Moved,50.3,4.3")
+        return stops
+
+    monkeypatch.setattr(stop_coordinates, "ingest_gtfs_stops", overtaken)
+    assert stop_coordinates.get_stop_coordinates("1040Z")["coordinates"]["lat"] == 50.2
+    monkeypatch.setattr(stop_coordinates, "ingest_gtfs_stops", read)
+    assert stop_coordinates.get_stop_coordinates("1040Z")["coordinates"]["lat"] == 50.3
+
+
+@pytest.fixture
+def stop_api(coordinates, monkeypatch):
+    """The stop details API, answering with the given (id, name, lat, lon) records it is asked for."""
     names = get_stop_names
     monkeypatch.setattr(names, "cached_stops", {})
     monkeypatch.setattr(names, "STOPS_CACHE_FILE", stop_coordinates.STOPS_CACHE_FILE.with_name("stops.json"))
     monkeypatch.setattr(names, "STOPS_API_URL", "https://example.test/stops")
     monkeypatch.setattr(names, "get_stop_info_from_gtfs", lambda stop_id: None)
     monkeypatch.setattr(names, "mobility_subscription_headers", lambda: {"Ocp-Apim-Subscription-Key": "stub"})
-    result = {
-        "id": "1040",
-        "name": '{"fr": "Arret", "nl": "Halte"}',
-        "gpscoordinates": '{"latitude": 50.1, "longitude": 4.1}',
-    }
-    monkeypatch.setattr(names.requests, "get", Mock(return_value=SimpleNamespace(
-        status_code=200, json=lambda: {"results": [result]}, raise_for_status=lambda: None
-    )))
 
-    stop = names.get_stop_names(["1040Z"])["1040Z"]
-    assert stop["name"] in ("Arret", "Halte")
+    def answer(*records):
+        def get(_url, params, **_kwargs):
+            results = [
+                {
+                    "id": stop_id,
+                    "name": json.dumps({"fr": name, "nl": name}),
+                    "gpscoordinates": json.dumps({"latitude": lat, "longitude": lon}),
+                }
+                for stop_id, name, lat, lon in records
+                if f'id="{stop_id}"' in params["where"]
+            ]
+            return SimpleNamespace(
+                status_code=200, json=lambda: {"results": results}, raise_for_status=lambda: None
+            )
+
+        monkeypatch.setattr(names.requests, "get", get)
+
+    return answer
+
+
+def test_api_data_of_regular_stop_does_not_move_temporary_stop(coordinates, stop_api):
+    coordinates("1040,REGULAR,50.1,4.1", "1040Z,REGULAR,50.2,4.2")
+    stop_api(("1040", "Arret", 50.1, 4.1))
+
+    stop = get_stop_names.get_stop_names(["1040Z"])["1040Z"]
+    assert stop["name"] == "Arret"
     assert stop["coordinates"] == {"lat": 50.2, "lon": 4.2}
     assert stop_coordinates.get_stop_coordinates("1040Z")["coordinates"] == {"lat": 50.2, "lon": 4.2}
+
+
+@pytest.mark.parametrize("requested", [["1040", "1040Z"], ["1040Z", "1040"]])
+def test_regular_and_temporary_stop_keep_their_own_api_data(coordinates, stop_api, requested):
+    coordinates("9999,OTHER,50.9,4.9")  # the feed knows neither
+    stop_api(("1040Z", "Temporary", 50.2, 4.2), ("1040", "Regular", 50.1, 4.1))
+
+    stops = get_stop_names.get_stop_names(requested)
+    assert stops["1040"]["name"] == "Regular"
+    assert stops["1040"]["coordinates"] == {"lat": 50.1, "lon": 4.1}
+    assert stops["1040Z"]["name"] == "Temporary"
+    assert stops["1040Z"]["coordinates"] == {"lat": 50.2, "lon": 4.2}
+
+
+def test_feed_overrides_api_position_of_temporary_stop(coordinates, stop_api):
+    coordinates("9999,OTHER,50.9,4.9")
+    stop_api(("1040Z", "Temporary", 50.2, 4.2))
+    get_stop_names.get_stop_names(["1040Z"])
+    position = lambda: stop_coordinates.get_stop_coordinates("1040Z")["coordinates"]["lat"]
+    assert position() == 50.2  # only the API has it
+    coordinates("1040Z,TEMPORARY,50.3,4.3")
+    assert position() == 50.3
+
+
+def test_name_lookup_drops_position_of_temporary_stop_gone_from_the_feed(coordinates, stop_api):
+    coordinates("1040,REGULAR,50.1,4.1")
+    stop_api()
+    get_stop_names.cached_stops["1040Z"] = {
+        "names": {"fr": "Arret", "nl": "Halte"},
+        "coordinates": {"lat": 50.2, "lon": 4.2},
+        "_metadata": {"source": "gtfs"},
+    }
+    stop = get_stop_names.get_stop_names(["1040Z"])["1040Z"]
+    assert stop["coordinates"] == {"lat": 50.1, "lon": 4.1}
+
+
+def test_coordinates_endpoint_prefers_the_regular_stop(coordinates, stop_api):
+    coordinates("1040Z,TEMPORARY,50.2,4.2")
+    names_cache = get_stop_names.STOPS_CACHE_FILE
+    old_names = json.dumps({"1040Z": {"coordinates": {"lat": 50.4, "lon": 4.4}}})
+    names_cache.write_text(old_names)
+    provider = object.__new__(StibProvider)
+    provider.config = {"STOPS_CACHE_FILE": names_cache}
+    lookup = lambda stop_id: asyncio.run(provider.get_stop_coordinates(stop_id))["coordinates"]
+
+    stop_api(("1040", "Regular", 50.1, 4.1))
+    assert lookup("1040") == {"lat": 50.1, "lon": 4.1}
+    names_cache.write_text(old_names)
+    get_stop_names.cached_stops.clear()
+    stop_coordinates.STOPS_CACHE_FILE.unlink()
+    stop_api()
+    assert lookup("1040") == {"lat": 50.2, "lon": 4.2}  # nothing but the temporary stop is left
+    assert lookup("1040Z") == {"lat": 50.2, "lon": 4.2}  # from the feed, not the old names cache

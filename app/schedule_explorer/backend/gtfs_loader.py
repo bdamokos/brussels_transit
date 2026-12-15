@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field, asdict
 from collections import Counter
 from datetime import date, datetime, timedelta
-from typing import List, Optional, Dict, Set, Callable
+from typing import List, Optional, Dict, Iterable, Set, Callable
 import pandas as pd
 from pathlib import Path
 import os
@@ -724,11 +724,42 @@ class FlixbusFeed:
     )  # trip_id -> list of stop times
     agencies: Dict[str, Agency] = field(default_factory=dict)  # agency_id -> Agency
     _feed: Optional["FlixbusFeed"] = field(default=None, repr=False)
+    # (route_id, direction) -> stops of all its trips, see routes_serving
+    _served_stops: Optional[Dict[tuple, Set[str]]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self):
         """Set feed reference on all routes"""
         for route in self.routes:
             route._feed = self
+
+    def routes_serving(self, stop_ids: Iterable[str]) -> List[Route]:
+        """One route object per route_id with a trip calling at any of these stops.
+
+        A direction whose displayed pattern has the stop comes first; otherwise any trip
+        counts, so that a stop only used by a diversion or a short run is found too.
+        """
+        wanted = set(stop_ids)
+        chosen = {}
+        for route in self.routes:
+            if any(stop.stop.id in wanted for stop in route.stops):
+                chosen.setdefault(route.route_id, route)
+        if self._served_stops is None:
+            served = {}
+            for trip in self.trips.values():
+                direction = "0" if trip.direction_id is None else str(trip.direction_id)
+                served.setdefault((trip.route_id, direction), set()).update(
+                    stop_time["stop_id"]
+                    for stop_time in self.stop_times_dict.get(trip.id, ())
+                )
+            self._served_stops = served
+        for route in self.routes:
+            if route.stops and wanted & self._served_stops.get(
+                (route.route_id, route.direction_id), set()
+            ):
+                chosen.setdefault(route.route_id, route)
+        return [route for route in self.routes if chosen.get(route.route_id) is route]
 
     def find_routes_between_stations(self, start_id: str, end_id: str) -> List[Route]:
         """Find all routes between two stations in any direction (start_id → end_id or end_id → start_id)"""
