@@ -14,7 +14,7 @@ DEFAULT_CONFIG = {
     "CACHE_DIR": PROJECT_ROOT / "cache" / "bkk",
     "GTFS_DIR": PROJECT_ROOT / "downloads",
     "STOP_IDS": [
-        "F01110-config.py"
+        "F01110"
     ],  # Should be set in local config - F01110 is a test stop
     "MONITORED_LINES": [],  # Should be set in local config
     "RATE_LIMIT_DELAY": 0.5,  # seconds between API calls

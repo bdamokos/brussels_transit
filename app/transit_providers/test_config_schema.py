@@ -1,6 +1,8 @@
 """Tests for the configuration schema and validation"""
 
 import pytest
+import config as app_config
+from types import SimpleNamespace
 from collections import UserDict
 from copy import deepcopy
 from pathlib import Path
@@ -275,11 +277,7 @@ def test_get_provider_config_debug_logs_do_not_leak_secrets(monkeypatch, caplog)
             "leaktest": {"provider_specific": {"MOBILITY_API_PRIMARY_KEY": secret}}
         },
     }
-    monkeypatch.setattr(
-        provider_config_mod,
-        "get_config",
-        lambda key, default=None: fake_config.get(key, default),
-    )
+    monkeypatch.setattr(app_config, "local_config", SimpleNamespace(**fake_config))
     provider_config_mod.get_provider_config.cache_clear()
     caplog.set_level(logging.DEBUG, logger="transit_providers.config")
     try:
@@ -291,3 +289,46 @@ def test_get_provider_config_debug_logs_do_not_leak_secrets(monkeypatch, caplog)
     assert merged["provider_specific"]["MOBILITY_API_PRIMARY_KEY"] == secret
     assert "1234" in caplog.text
     assert secret not in caplog.text
+
+
+@pytest.fixture
+def provider_settings(monkeypatch):
+    """Keep the registry and memoized settings isolated from other tests."""
+    from . import config as providers
+
+    monkeypatch.setattr(providers, "PROVIDER_DEFAULTS", {})
+    providers.get_provider_config.cache_clear()
+    yield providers
+    providers.get_provider_config.cache_clear()
+
+
+def test_bkk_stop_without_local_file(provider_settings, monkeypatch):
+    monkeypatch.setattr(app_config, "local_config", None)
+    provider_settings.register_provider_config("bkk", {"STOP_IDS": ["fallback"]})
+    assert provider_settings.get_provider_config("bkk")["STOP_IDS"] == ["F01111"]
+
+
+def test_partial_local_settings_keep_other_defaults(provider_settings, monkeypatch):
+    defaults = {
+        "bkk": {"stops": [{"id": "F01111"}]},
+        "letec": {"provider_specific": {"delay": 1, "limit": 2}},
+    }
+    local = {"tec": {"provider_specific": {"delay": 3}}}
+    monkeypatch.setattr(app_config, "default_config", SimpleNamespace(PROVIDER_CONFIG=defaults))
+    monkeypatch.setattr(app_config, "local_config", SimpleNamespace(PROVIDER_CONFIG=local))
+
+    assert provider_settings.get_provider_config("bkk")["STOP_IDS"] == ["F01111"]
+    merged = provider_settings.get_provider_config("letec")
+    assert merged["provider_specific"] == {"delay": 3, "limit": 2}
+    assert defaults["letec"]["provider_specific"]["delay"] == 1
+
+
+def test_missing_default_file_keeps_provider_and_local_settings(provider_settings, monkeypatch):
+    monkeypatch.setattr(app_config, "default_config", None)
+    local = {"bkk": {"stops": [{"id": "local"}]}}
+    monkeypatch.setattr(app_config, "local_config", SimpleNamespace(PROVIDER_CONFIG=local))
+    provider_settings.register_provider_config("bkk", {"STOP_IDS": [], "limit": 1})
+
+    result = provider_settings.get_provider_config("bkk")
+    assert result["STOP_IDS"] == ["local"]
+    assert result["limit"] == 1

@@ -1,6 +1,7 @@
 # app/transit_providers/config.py
 
 from typing import Dict, Any
+import config as app_config
 from config import get_config
 import logging
 from copy import deepcopy
@@ -145,41 +146,18 @@ def get_provider_config(provider_name: str) -> Dict[str, Any]:
             else:
                 config[key] = deepcopy(default_value)
 
-    # Then, check PROVIDER_CONFIG in default.py
-    provider_config_map = get_config("PROVIDER_CONFIG", {})
-    default_provider_config = {}
-    for alias, canonical in PROVIDER_ALIASES.items():
-        if canonical == provider_name:
-            default_provider_config = deep_update(
-                default_provider_config,
-                deepcopy(provider_config_map.get(alias, {})),
-            )
-    default_provider_config = deep_update(
-        default_provider_config,
-        deepcopy(provider_config_map.get(provider_name, {})),
-    )
-    logger.debug(
-        f"Provider config from default.py for {provider_name}: "
-        f"{redact_config(default_provider_config)}"
-    )
-    if default_provider_config:
-        config = deep_update(config, deepcopy(default_provider_config))
-    logger.debug(f"After default.py for {provider_name}: {redact_config(config)}")
-
-    # Get user config from local.py and merge it (most important)
-    provider_config = get_config("PROVIDER_CONFIG", {})
-    user_config = {}
-    for alias, canonical in PROVIDER_ALIASES.items():
-        if canonical == provider_name:
-            user_config = deep_update(
-                user_config, deepcopy(provider_config.get(alias, {}))
-            )
-    user_config = deep_update(
-        user_config, deepcopy(provider_config.get(provider_name, {}))
-    )
-    logger.debug(f"User config from local.py for {provider_name}: {redact_config(user_config)}")
-    if user_config:
-        config = deep_update(config, user_config)
-    logger.debug(f"Final merged config for {provider_name}: {redact_config(config)}")
+    # get_config resolves a whole key at once. Read each mapping separately
+    # so a local override for one provider cannot hide the other defaults.
+    for source, module in (
+        ("default.py", app_config.default_config),
+        ("local.py", app_config.local_config),
+    ):
+        provider_map = getattr(module, "PROVIDER_CONFIG", {})
+        for alias, canonical in PROVIDER_ALIASES.items():
+            if canonical == provider_name and alias in provider_map:
+                config = deep_update(config, provider_map[alias])
+        if provider_name in provider_map:
+            config = deep_update(config, provider_map[provider_name])
+        logger.debug(f"After {source} for {provider_name}: {redact_config(config)}")
 
     return config
