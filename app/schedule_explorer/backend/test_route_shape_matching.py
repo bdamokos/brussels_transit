@@ -183,6 +183,9 @@ def test_routes_endpoint_matches_trip_direction_shape(
         )
 
     feed = gtfs_loader.load_feed(tmp_path)
+    for route in feed.routes:
+        assert route.shape is not None
+        assert route.shape is feed.shapes[route.shape.shape_id]
     monkeypatch.setattr(main, "feed", feed)
 
     # Direction 1 is second in feed.routes; previously /routes returned direction 0's shape.

@@ -1442,9 +1442,13 @@ def deserialize_gtfs_data(data: bytes) -> "FlixbusFeed":
             ]
             route_data["stops"] = route_stops
 
-            # Convert shape if present
+            # Convert shape if present, sharing the deserialized Shape object from feed.shapes
             if route_data.get("shape"):
-                route_data["shape"] = Shape(**route_data["shape"])
+                shape_data = route_data["shape"]
+                shape_id = shape_data.get("shape_id")
+                route_data["shape"] = (
+                    shapes.get(shape_id) if shape_id is not None else None
+                ) or Shape(**shape_data)
 
             # Add trips to route
             route_trips = []
