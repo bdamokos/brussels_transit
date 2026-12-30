@@ -270,6 +270,9 @@ class Route:
     _feed: Optional["FlixbusFeed"] = field(
         default=None, repr=False, compare=False, hash=False
     )
+    _service_info_calculated: bool = field(
+        default=False, repr=False, compare=False, hash=False
+    )
     # New debug and service calendar fields
     service_days_explicit: List[str] = field(
         default_factory=list
@@ -386,6 +389,7 @@ class Route:
         if not self._feed:
             logger.error(f"Route {self.route_id}: No feed available")
             return
+        self._service_info_calculated = True
 
         if _route_trips is not None:
             trips = _route_trips
@@ -862,13 +866,14 @@ class FlixbusFeed:
 
             # Reuse the route's overall service days so /routes matches stop explorer.
             if (
-                not base_route.service_days
+                not base_route._service_info_calculated
+                and not base_route.service_days
                 and base_route.service_calendar is None
                 and (self.calendars or self.calendar_dates)
             ):
                 base_route._feed = self
                 base_route.calculate_service_info()
-            route_service_days = list(base_route.service_days)
+            route_service_days = base_route.service_days
 
             for trip in trips:
                 # Get stop times for this trip
@@ -944,10 +949,11 @@ class FlixbusFeed:
                     direction_id=trip.direction_id,
                     trips=[trip],  # Add the trip to the trips list
                     _feed=None,  # Avoid redundant __post_init__ recalculation
-                    service_days_explicit=list(base_route.service_days_explicit),
-                    calendar_dates_additions=list(base_route.calendar_dates_additions),
-                    calendar_dates_removals=list(base_route.calendar_dates_removals),
-                    valid_calendar_days=list(base_route.valid_calendar_days),
+                    _service_info_calculated=True,
+                    service_days_explicit=base_route.service_days_explicit,
+                    calendar_dates_additions=base_route.calendar_dates_additions,
+                    calendar_dates_removals=base_route.calendar_dates_removals,
+                    valid_calendar_days=base_route.valid_calendar_days,
                     service_calendar=base_route.service_calendar,
                 )
                 route._feed = self
@@ -1366,7 +1372,9 @@ def deserialize_gtfs_data(data: bytes) -> "FlixbusFeed":
                     datetime.fromisoformat(d) for d in route_data["valid_calendar_days"]
                 ]
 
-            routes.append(Route(**route_data))
+            route = Route(**route_data)
+            route._service_info_calculated = True
+            routes.append(route)
 
         # Create feed instance
         feed = FlixbusFeed(
