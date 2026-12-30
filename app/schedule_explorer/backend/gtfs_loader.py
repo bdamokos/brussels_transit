@@ -27,6 +27,36 @@ logger = logging.getLogger("schedule_explorer.gtfs_loader")
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
+def _stop_time_day_offset(time_str: Optional[str]) -> Optional[int]:
+    """Return the calendar-day offset for a GTFS HH:MM:SS time (e.g. 24:30:00 -> 1)."""
+    if not time_str or not isinstance(time_str, str):
+        return None
+    hours_part = time_str.split(":", 1)[0].strip()
+    if not hours_part:
+        return None
+    try:
+        hours = int(hours_part)
+    except ValueError:
+        return None
+    if hours < 0:
+        return None
+    return hours // 24
+
+
+def _trip_day_offsets(trip: "Trip", feed: Optional["FlixbusFeed"]) -> Set[int]:
+    """Return the calendar-day offsets present in a trip's stop times."""
+    stop_times = trip.stop_times
+    if not stop_times and feed is not None:
+        stop_times = feed.stop_times_dict.get(trip.id, ())
+    offsets: Set[int] = set()
+    for stop_time in stop_times:
+        for field_name in ("arrival_time", "departure_time"):
+            offset = _stop_time_day_offset(stop_time.get(field_name))
+            if offset is not None:
+                offsets.add(offset)
+    return offsets or {0}
+
+
 def _optional_gtfs_id(value: str) -> Optional[str]:
     """Preserve literal IDs such as NA and 0007; only an empty field is unset.
 
@@ -240,6 +270,9 @@ class Route:
     _feed: Optional["FlixbusFeed"] = field(
         default=None, repr=False, compare=False, hash=False
     )
+    _service_info_calculated: bool = field(
+        default=False, repr=False, compare=False, hash=False
+    )
     # New debug and service calendar fields
     service_days_explicit: List[str] = field(
         default_factory=list
@@ -341,238 +374,119 @@ class Route:
 
         return sorted(list(days))
 
-    def calculate_service_info(self) -> None:
-        """Calculate service calendar information"""
-        # logger.info(
-        #     f"=== Starting service calendar calculation for route {self.route_id} ==="
-        # )
+    def calculate_service_info(
+        self,
+        *,
+        _route_trips: Optional[List[Trip]] = None,
+        _exceptions_by_service: Optional[Dict[str, List[CalendarDate]]] = None,
+        _service_dates_cache: Optional[Dict[str, Set[datetime]]] = None,
+    ) -> None:
+        """Calculate service calendar information across all trips of this route.
 
-        if not self.trips or not self._feed:
-            logger.error(f"Route {self.route_id}: No trips or feed available")
+        Accounts for GTFS stop times >= 24:00:00 so post-midnight service is
+        attributed to the calendar day(s) on which stops are actually served.
+        """
+        if not self._feed:
+            logger.error(f"Route {self.route_id}: No feed available")
+            return
+        self._service_info_calculated = True
+
+        if _route_trips is not None:
+            trips = _route_trips
+        else:
+            feed_trips = [
+                trip
+                for trip in self._feed.trips.values()
+                if trip.route_id == self.route_id
+            ]
+            trips = feed_trips or self.trips
+
+        if not trips:
+            logger.error(f"Route {self.route_id}: No trips available")
             return
 
-        # Get unique service IDs from all trips
-        service_ids = {trip.service_id for trip in self.trips}
-        # logger.info(f"Route {self.route_id}: Found service IDs: {service_ids}")
-
-        # Log the actual service IDs we found in calendar.txt and calendar_dates.txt
-        calendar_service_ids = set(self._feed.calendars.keys())
-        calendar_dates_service_ids = {cd.service_id for cd in self._feed.calendar_dates}
-        # logger.info(
-        #     f"Route {self.route_id}: Service IDs in calendar.txt: {calendar_service_ids}"
-        # )
-        # logger.info(
-        #     f"Route {self.route_id}: Service IDs in calendar_dates.txt: {calendar_dates_service_ids}"
-        # )
-
-        # Calculate how many of our service IDs are in each file
-        calendar_matches = service_ids & calendar_service_ids
-        calendar_dates_matches = service_ids & calendar_dates_service_ids
-        # logger.info(
-        #     f"Route {self.route_id}: Found {len(calendar_matches)}/{len(service_ids)} service IDs in calendar.txt"
-        # )
-        # logger.info(
-        #     f"Route {self.route_id}: Found {len(calendar_dates_matches)}/{len(service_ids)} service IDs in calendar_dates.txt"
-        # )
+        # Pair each service_id with the calendar-day offsets of trips using it.
+        offsets_by_service: Dict[str, Set[int]] = {}
+        for trip in trips:
+            offsets_by_service.setdefault(trip.service_id, set()).update(
+                _trip_day_offsets(trip, self._feed)
+            )
+        service_ids = set(offsets_by_service)
 
         # Calculate service_days_explicit from calendar.txt
-        self.service_days_explicit = []
-        has_regular_calendar = False
-        has_calendar_entries = False
+        explicit_days: Set[str] = set()
         for service_id in service_ids:
-            if service_id in self._feed.calendars:
-                has_calendar_entries = True
-                calendar = self._feed.calendars[service_id]
-                # logger.info(
-                #     f"Route {self.route_id}: Service {service_id} found in calendar.txt"
-                # )
-                # # Only consider this calendar if it has at least one day set to 1
-                active_days = []
-                for day in [
-                    "monday",
-                    "tuesday",
-                    "wednesday",
-                    "thursday",
-                    "friday",
-                    "saturday",
-                    "sunday",
-                ]:
+            calendar = self._feed.calendars.get(service_id)
+            if calendar is not None:
+                for day in WEEKDAYS:
                     if getattr(calendar, day):
-                        active_days.append(day)
-                if active_days:
-                    has_regular_calendar = True
-                    for day in active_days:
-                        self.service_days_explicit.append(day.capitalize())
-            #         logger.info(
-            #             f"Route {self.route_id}: Service {service_id} active on: {', '.join(active_days)}"
-            #         )
-            #     else:
-            #         logger.info(
-            #             f"Route {self.route_id}: Service {service_id} has no active days in calendar.txt"
-            #         )
-            # else:
-            #     logger.info(
-            #         f"Route {self.route_id}: Service {service_id} not found in calendar.txt"
-            #     )
-        self.service_days_explicit = sorted(list(set(self.service_days_explicit)))
-        # logger.info(
-        #     f"Route {self.route_id}: Final service_days_explicit: {self.service_days_explicit}"
-        # )
+                        explicit_days.add(day.capitalize())
+        self.service_days_explicit = sorted(explicit_days)
 
         # Calculate calendar_dates_additions and calendar_dates_removals
-        self.calendar_dates_additions = []
-        self.calendar_dates_removals = []
-        additions_by_service = {}  # service_id -> list of dates
-        removals_by_service = {}  # service_id -> list of dates
-        for cal_date in self._feed.calendar_dates:
-            if cal_date.service_id in service_ids:
-                if cal_date.exception_type == 1:  # Service added
-                    self.calendar_dates_additions.append(cal_date.date)
-                    if cal_date.service_id not in additions_by_service:
-                        additions_by_service[cal_date.service_id] = []
-                    additions_by_service[cal_date.service_id].append(cal_date.date)
-                elif cal_date.exception_type == 2:  # Service removed
-                    self.calendar_dates_removals.append(cal_date.date)
-                    if cal_date.service_id not in removals_by_service:
-                        removals_by_service[cal_date.service_id] = []
-                    removals_by_service[cal_date.service_id].append(cal_date.date)
-
-        # Log additions and removals by service ID
+        exceptions_by_service = (
+            _exceptions_by_service
+            if _exceptions_by_service is not None
+            else self._feed._calendar_dates_by_service()
+        )
+        additions: List[datetime] = []
+        removals: List[datetime] = []
         for service_id in service_ids:
-            additions = additions_by_service.get(service_id, [])
-            removals = removals_by_service.get(service_id, [])
-            # logger.info(
-            #     f"Route {self.route_id}: Service {service_id} has {len(additions)} additions and {len(removals)} removals"
-            # )
-            # if additions:
-            #     logger.info(
-            #         f"Route {self.route_id}: Service {service_id} additions: {[d.strftime('%Y-%m-%d') for d in additions]}"
-            #     )
-            # if removals:
-            #     logger.info(
-            #         f"Route {self.route_id}: Service {service_id} removals: {[d.strftime('%Y-%m-%d') for d in removals]}"
-            #     )
+            for cal_date in exceptions_by_service.get(service_id, ()):
+                if cal_date.exception_type == 1:
+                    additions.append(cal_date.date)
+                elif cal_date.exception_type == 2:
+                    removals.append(cal_date.date)
+        self.calendar_dates_additions = additions
+        self.calendar_dates_removals = removals
 
-        # Calculate valid_calendar_days
-        self.valid_calendar_days = []
-        if has_regular_calendar:
-            # logger.info(
-            #     f"Route {self.route_id}: Using regular calendar (has_regular_calendar=True)"
-            # )
-            # Get the feed's validity window from calendar.txt
-            start_dates = []
-            end_dates = []
-            for service_id in service_ids:
-                if service_id in self._feed.calendars:
-                    calendar = self._feed.calendars[service_id]
-                    start_dates.append(calendar.start_date)
-                    end_dates.append(calendar.end_date)
-                    # logger.info(
-                    #     f"Route {self.route_id}: Service {service_id} validity: {calendar.start_date.strftime('%Y-%m-%d')} to {calendar.end_date.strftime('%Y-%m-%d')}"
-                    # )
+        # Shift each service's active GTFS dates by its trips' stop-time day offsets.
+        operating_dates: Set[datetime] = set()
+        for service_id, offsets in offsets_by_service.items():
+            if _service_dates_cache is not None and service_id in _service_dates_cache:
+                base_dates = _service_dates_cache[service_id]
+            else:
+                base_dates = self._feed.service_dates(service_id, exceptions_by_service)
+                if _service_dates_cache is not None:
+                    _service_dates_cache[service_id] = base_dates
+            if not base_dates:
+                continue
+            for offset in offsets:
+                if offset == 0:
+                    operating_dates.update(base_dates)
+                else:
+                    delta = timedelta(days=offset)
+                    operating_dates.update(d + delta for d in base_dates)
 
-            if start_dates and end_dates:
-                start_date = min(start_dates)
-                end_date = max(end_dates)
-                # logger.info(
-                #     f"Route {self.route_id}: Calendar window: {start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}"
-                # )
+        self.valid_calendar_days = sorted(operating_dates)
 
-                # For each day in the window, check if the route operates
-                current_date = start_date
-                while current_date <= end_date:
-                    if self.operates_on(current_date):
-                        self.valid_calendar_days.append(current_date)
-                        # logger.info(
-                        #     f"Route {self.route_id}: Service operates on {current_date.strftime('%Y-%m-%d')}"
-                        # )
-                    current_date += timedelta(days=1)
-            # else:
-            #     logger.error(
-            #         f"Route {self.route_id}: No valid dates found in calendar.txt despite has_regular_calendar=True"
-            #     )
-        else:
-            # logger.info(
-            #     f"Route {self.route_id}: Using calendar_dates.txt (has_regular_calendar=False)"
-            # )
-            if self.calendar_dates_additions:
-                self.valid_calendar_days = sorted(self.calendar_dates_additions)
-            #     logger.info(
-            #         f"Route {self.route_id}: Valid calendar days from additions: {[d.strftime('%Y-%m-%d') for d in self.valid_calendar_days]}"
-            #     )
-            # else:
-            #     logger.error(
-            #         f"Route {self.route_id}: No calendar_dates_additions found despite using calendar_dates.txt"
-            # )
-
-        # Create human-readable service calendar
+        # Create human-readable service calendar and derive operating weekdays.
         if self.valid_calendar_days:
-            # Group consecutive dates
             date_ranges = []
             current_range = [self.valid_calendar_days[0]]
-
-            # Remove duplicates and sort
-            unique_dates = sorted(list(set(self.valid_calendar_days)))
-
-            # Group into continuous ranges
-            for date in unique_dates[1:]:
-                if date - current_range[-1] <= timedelta(
-                    days=1
-                ):  # Allow 1 day gap to merge duplicates
-                    current_range.append(date)
+            for current_day in self.valid_calendar_days[1:]:
+                if current_day - current_range[-1] <= timedelta(days=1):
+                    current_range.append(current_day)
                 else:
-                    # Only add the first and last date of the range
                     date_ranges.append([current_range[0], current_range[-1]])
-                    current_range = [date]
-            # Add the last range
+                    current_range = [current_day]
             date_ranges.append([current_range[0], current_range[-1]])
 
-            # Format date ranges
-            formatted_ranges = []
-            for start_date, end_date in date_ranges:
-                if start_date == end_date:
-                    formatted_ranges.append(start_date.strftime("%Y-%m-%d"))
-                else:
-                    formatted_ranges.append(
-                        f"{start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}"
-                    )
-
+            formatted_ranges = [
+                start_date.strftime("%Y-%m-%d")
+                if start_date == end_date
+                else f"{start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}"
+                for start_date, end_date in date_ranges
+            ]
             self.service_calendar = "; ".join(formatted_ranges)
-            # logger.info(
-            #     f"Route {self.route_id}: Service calendar: {self.service_calendar}"
-            # )
+            weekdays = {WEEKDAYS[d.weekday()] for d in self.valid_calendar_days}
+            self.service_days = sorted(weekdays, key=WEEKDAYS.index)
         else:
             self.service_calendar = None
-            # logger.error(
-            #     f"Route {self.route_id}: No service calendar (no valid calendar days)"
-            # )
-
-        # Update service_days based on valid_calendar_days
-        if self.valid_calendar_days:
-            weekdays = {d.strftime("%A").lower() for d in self.valid_calendar_days}
-            self.service_days = sorted(list(weekdays))
-            # logger.info(
-            #     f"Route {self.route_id}: Final service_days: {self.service_days}"
-            # )
-        else:
+            self.service_days = []
             logger.error(
                 f"Route {self.route_id}: No service_days (no valid calendar days)"
             )
-
-        # If we have calendar_dates_additions but no service_days yet, calculate them from the additions
-        if not self.service_days and self.calendar_dates_additions:
-            weekdays = {d.strftime("%A").lower() for d in self.calendar_dates_additions}
-            self.service_days = sorted(list(weekdays))
-            # logger.info(
-            #     f"Route {self.route_id}: Service days calculated from calendar_dates_additions: {self.service_days}"
-            # )
-
-        # logger.info(
-        #     f"=== Completed service calendar calculation for route {self.route_id} ==="
-        # )
-        # logger.info(
-        #     f"Final state: service_days={self.service_days}, service_calendar={self.service_calendar}, valid_calendar_days={len(self.valid_calendar_days)} days"
-        # )
 
     def operates_on(self, date: datetime) -> bool:
         """Check if this route operates on a specific date"""
@@ -867,6 +781,55 @@ class FlixbusFeed:
             return stop.translations[language]
         return stop.name
 
+    def _calendar_dates_by_service(self) -> Dict[str, List[CalendarDate]]:
+        grouped: Dict[str, List[CalendarDate]] = {}
+        for cal_date in self.calendar_dates:
+            grouped.setdefault(cal_date.service_id, []).append(cal_date)
+        return grouped
+
+    def service_dates(
+        self,
+        service_id: str,
+        _exceptions_by_service: Optional[Dict[str, List[CalendarDate]]] = None,
+    ) -> Set[datetime]:
+        """Return all GTFS service dates (midnight datetimes) when service_id runs."""
+        dates: Set[datetime] = set()
+        calendar = self.calendars.get(service_id)
+        if calendar is not None:
+            active_weekdays = {
+                idx for idx, day in enumerate(WEEKDAYS) if getattr(calendar, day)
+            }
+            if active_weekdays:
+                current = calendar.start_date
+                while current <= calendar.end_date:
+                    if current.weekday() in active_weekdays:
+                        dates.add(current)
+                    current += timedelta(days=1)
+
+        exceptions = (
+            _exceptions_by_service.get(service_id, ())
+            if _exceptions_by_service is not None
+            else (cd for cd in self.calendar_dates if cd.service_id == service_id)
+        )
+        for exception in exceptions:
+            if exception.exception_type == 1:
+                dates.add(exception.date)
+            elif exception.exception_type == 2:
+                dates.discard(exception.date)
+        return dates
+
+    def service_ids_for_weekday(self, weekday: str) -> Set[str]:
+        """Return service IDs whose GTFS service dates include the given weekday name."""
+        target_weekday = WEEKDAYS.index(weekday.lower())
+        exceptions_by_service = self._calendar_dates_by_service()
+        all_service_ids = set(self.calendars) | set(exceptions_by_service)
+        matching: Set[str] = set()
+        for service_id in all_service_ids:
+            dates = self.service_dates(service_id, exceptions_by_service)
+            if any(d.weekday() == target_weekday for d in dates):
+                matching.add(service_id)
+        return matching
+
     def active_service_ids(self, day: date) -> Optional[Set[str]]:
         """Services running on a date, or None when the feed does not cover that date."""
         covered = False
@@ -929,6 +892,17 @@ class FlixbusFeed:
                 continue
             fallback_route = route_variants[0]
 
+            # Reuse the route's overall service days so /routes matches stop explorer.
+            if (
+                not fallback_route._service_info_calculated
+                and not fallback_route.service_days
+                and fallback_route.service_calendar is None
+                and (self.calendars or self.calendar_dates)
+            ):
+                fallback_route._feed = self
+                fallback_route.calculate_service_info()
+            route_service_days = fallback_route.service_days
+
             for trip in trips:
                 trip_direction = (
                     "0" if trip.direction_id is None else str(trip.direction_id)
@@ -988,34 +962,6 @@ class FlixbusFeed:
                     for st in relevant_stops
                 ]
 
-                # Get service days for this trip
-                service_days = set()
-                service_id = trip.service_id
-                if service_id in self.calendars:
-                    calendar = self.calendars[service_id]
-                    if calendar.monday:
-                        service_days.add("monday")
-                    if calendar.tuesday:
-                        service_days.add("tuesday")
-                    if calendar.wednesday:
-                        service_days.add("wednesday")
-                    if calendar.thursday:
-                        service_days.add("thursday")
-                    if calendar.friday:
-                        service_days.add("friday")
-                    if calendar.saturday:
-                        service_days.add("saturday")
-                    if calendar.sunday:
-                        service_days.add("sunday")
-                else:
-                    # If no regular calendar, get service days from calendar_dates
-                    for cal_date in self.calendar_dates:
-                        if (
-                            cal_date.service_id == service_id
-                            and cal_date.exception_type == 1
-                        ):
-                            service_days.add(cal_date.date.strftime("%A").lower())
-
                 trip_shape = (
                     shapes_by_id.get(trip.shape_id)
                     if trip.shape_id is not None
@@ -1029,7 +975,7 @@ class FlixbusFeed:
                     route_id=base_route.route_id,
                     route_name=base_route.route_name,
                     trip_id=trip.id,
-                    service_days=sorted(list(service_days)),
+                    service_days=list(route_service_days),
                     stops=route_stops,
                     shape=trip_shape,
                     short_name=base_route.short_name,
@@ -1044,10 +990,15 @@ class FlixbusFeed:
                     ],  # Set service_ids to this trip's service_id
                     direction_id=trip.direction_id,
                     trips=[trip],  # Add the trip to the trips list
-                    _feed=self,  # Set feed reference to self
+                    _feed=None,  # Avoid redundant __post_init__ recalculation
+                    _service_info_calculated=True,
+                    service_days_explicit=fallback_route.service_days_explicit,
+                    calendar_dates_additions=fallback_route.calendar_dates_additions,
+                    calendar_dates_removals=fallback_route.calendar_dates_removals,
+                    valid_calendar_days=fallback_route.valid_calendar_days,
+                    service_calendar=fallback_route.service_calendar,
                 )
-                # Calculate service days after initialization
-                route.calculate_service_info()
+                route._feed = self
                 routes.append(route)
 
         return routes
@@ -1264,8 +1215,8 @@ def load_translations(gtfs_dir: str) -> dict[str, dict[str, str]]:
     return translations
 
 
-# Rebuild caches written before shapes were stored on the feed for per-trip lookup.
-CACHE_VERSION = "4.0.0.5"
+# Rebuild caches written before shapes and post-midnight service_days were stored on the feed.
+CACHE_VERSION = "4.0.0.6"
 
 
 def serialize_gtfs_data(feed: "FlixbusFeed") -> bytes:
@@ -1476,7 +1427,9 @@ def deserialize_gtfs_data(data: bytes) -> "FlixbusFeed":
                     datetime.fromisoformat(d) for d in route_data["valid_calendar_days"]
                 ]
 
-            routes.append(Route(**route_data))
+            route = Route(**route_data)
+            route._service_info_calculated = True
+            routes.append(route)
 
         # Create feed instance
         feed = FlixbusFeed(
@@ -2229,32 +2182,12 @@ def load_feed(
                     )
                 )
 
-            # Calculate service days based on all service IDs for this route
-            service_days = set()
-            for service_id in route_service_ids[route_id]:
-                if service_id in calendars:
-                    calendar = calendars[service_id]
-                    if calendar.monday:
-                        service_days.add("monday")
-                    if calendar.tuesday:
-                        service_days.add("tuesday")
-                    if calendar.wednesday:
-                        service_days.add("wednesday")
-                    if calendar.thursday:
-                        service_days.add("thursday")
-                    if calendar.friday:
-                        service_days.add("friday")
-                    if calendar.saturday:
-                        service_days.add("saturday")
-                    if calendar.sunday:
-                        service_days.add("sunday")
-
-            # Create the route object
+            # Create the route object (service_days is computed below via calculate_service_info)
             route = Route(
                 route_id=route_id,
                 route_name=route_info["route_long_name"] or f"Route {route_id}",
                 trip_id=reference_trip.id,
-                service_days=sorted(list(service_days)),
+                service_days=[],
                 stops=route_stops,
                 shape=(
                     shapes.get(reference_trip.shape_id)
@@ -2298,8 +2231,17 @@ def load_feed(
     # Calculate service info for all routes
     t0 = time.time()
     logger.info("Calculating service info for all routes...")
+    trips_by_route: Dict[str, List[Trip]] = {}
+    for trip in feed.trips.values():
+        trips_by_route.setdefault(trip.route_id, []).append(trip)
+    exceptions_by_service = feed._calendar_dates_by_service()
+    service_dates_cache: Dict[str, Set[datetime]] = {}
     for route in feed.routes:
-        route.calculate_service_info()
+        route.calculate_service_info(
+            _route_trips=trips_by_route.get(route.route_id),
+            _exceptions_by_service=exceptions_by_service,
+            _service_dates_cache=service_dates_cache,
+        )
     logger.info(
         f"Calculated service info for {len(feed.routes)} routes in {time.time() - t0:.2f} seconds"
     )
