@@ -34,7 +34,7 @@ from .models import (
     LineInfo,
     BoundingBox,
 )
-from .gtfs_loader import FlixbusFeed, load_feed
+from .gtfs_loader import FlixbusFeed, WEEKDAYS, load_feed
 
 # Configure download directory - hardcoded to project root/downloads
 DOWNLOAD_DIR = FilePath(os.environ["PROJECT_ROOT"]) / "downloads"
@@ -840,7 +840,11 @@ async def get_routes(
                 raise HTTPException(status_code=400, detail="Invalid date format")
             service_ids = feed.active_service_ids(target_date.date())
             if service_ids is None:
-                day_name = target_date.strftime("%A").lower()
+                weekday = WEEKDAYS[target_date.weekday()]
+                if feed.calendars or feed.calendar_dates:
+                    service_ids = feed.service_ids_for_weekday(weekday)
+                else:
+                    day_name = weekday
 
         # Find routes for all combinations
         all_routes = []
