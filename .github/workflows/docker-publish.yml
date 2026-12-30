@@ -70,6 +70,7 @@ jobs:
             app/schedule_explorer/backend/test_gtfs_precache.py \
             app/schedule_explorer/backend/test_gtfs_identifiers.py \
             app/schedule_explorer/backend/test_optional_route_names.py \
+            app/schedule_explorer/backend/test_route_shape_matching.py \
             app/transit_providers/test_realtime_bindings.py \
             app/transit_providers/test_config_schema.py \
             app/transit_providers/test_config_integration.py \
