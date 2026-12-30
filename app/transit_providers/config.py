@@ -66,16 +66,19 @@ def deep_update(base_dict: Dict, update_dict: Dict) -> Dict:
 
     Lists and other non-dict values are always replaced entirely.
     Special cases:
-    - When 'stops' is provided, 'STOP_IDS' is updated with the IDs from the stops list
+    - When 'stops' is provided (and not None), 'STOP_IDS' is updated with the IDs from the stops list;
+      when 'stops' is None, existing 'stops'/'STOP_IDS' values are preserved.
     """
     result = deepcopy(base_dict)
 
-    # Special case: if 'stops' is provided, update STOP_IDS
-    if "stops" in update_dict:
+    # Special case: if 'stops' is provided and not None, update STOP_IDS
+    if "stops" in update_dict and update_dict["stops"] is not None:
         stop_ids = [stop["id"] for stop in update_dict["stops"]]
         result["STOP_IDS"] = stop_ids
 
     for key, value in update_dict.items():
+        if key == "stops" and value is None:
+            continue
         # If the value is a dict and the existing value is also a dict, merge recursively
         if isinstance(value, dict) and key in result and isinstance(result[key], dict):
             result[key] = deep_update(result[key], value)
