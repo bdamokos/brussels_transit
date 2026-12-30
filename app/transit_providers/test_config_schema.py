@@ -1,5 +1,8 @@
 """Tests for the configuration schema and validation"""
 
+import importlib.util
+import sys
+import types
 import pytest
 import config as app_config
 from types import SimpleNamespace
@@ -386,3 +389,318 @@ def test_local_prefixed_keys_override_default_provider_config(
         ),
     )
     assert provider_settings.get_provider_config("bkk")["STOP_IDS"] == ["F08888"]
+
+
+_REAL_PROVIDER_CONFIG_PATHS = {
+    "stib": Path(__file__).resolve().parent / "be" / "stib" / "config.py",
+    "delijn": Path(__file__).resolve().parent / "be" / "delijn" / "config.py",
+    "bkk": Path(__file__).resolve().parent / "hu" / "bkk" / "config.py",
+    "sncb": Path(__file__).resolve().parent / "be" / "sncb" / "config.py",
+    "letec": Path(__file__).resolve().parent / "be" / "letec" / "config.py",
+}
+
+
+def _load_real_provider_defaults(monkeypatch, providers_module):
+    """Load each real provider config.py into the isolated registry without
+    importing provider package __init__.py modules (which can trigger runtime setup).
+    """
+    alt_providers = sys.modules.get("transit_providers.config")
+    if alt_providers is not None and alt_providers is not providers_module:
+        monkeypatch.setattr(alt_providers, "PROVIDER_DEFAULTS", {})
+
+    stib_pkg_name = "_isolated_stib_pkg"
+    stib_dir = _REAL_PROVIDER_CONFIG_PATHS["stib"].parent
+    stib_pkg = types.ModuleType(stib_pkg_name)
+    stib_pkg.__path__ = [str(stib_dir)]
+    monkeypatch.setitem(sys.modules, stib_pkg_name, stib_pkg)
+
+    mobility_spec = importlib.util.spec_from_file_location(
+        f"{stib_pkg_name}.mobility", stib_dir / "mobility.py"
+    )
+    mobility_mod = importlib.util.module_from_spec(mobility_spec)
+    monkeypatch.setitem(sys.modules, f"{stib_pkg_name}.mobility", mobility_mod)
+    mobility_spec.loader.exec_module(mobility_mod)
+
+    loaded = {}
+    for provider_name, config_path in _REAL_PROVIDER_CONFIG_PATHS.items():
+        mod_name = (
+            f"{stib_pkg_name}.config"
+            if provider_name == "stib"
+            else f"_isolated_{provider_name}_config"
+        )
+        spec = importlib.util.spec_from_file_location(mod_name, config_path)
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, mod_name, module)
+        spec.loader.exec_module(module)
+        providers_module.register_provider_config(provider_name, module.DEFAULT_CONFIG)
+        loaded[provider_name] = module.DEFAULT_CONFIG
+
+    assert set(providers_module.PROVIDER_DEFAULTS) == set(_REAL_PROVIDER_CONFIG_PATHS)
+    return loaded
+
+
+@pytest.mark.parametrize(
+    "provider_name, default_stop_ids, preserved_key, expected_preserved, sibling",
+    [
+        ("stib", ["8122"], "GTFS_CACHE_DURATION", 86400, "bkk"),
+        (
+            "delijn",
+            ["307250", "307251"],
+            "API_URL",
+            "https://api.delijn.be/DLKernOpenData/api/v1",
+            "bkk",
+        ),
+        ("bkk", ["F01111"], "PROVIDER_ID", "mdb-990", "delijn"),
+        ("sncb", ["8813003"], "PROVIDER_ID", "mdb-1859", "bkk"),
+        ("letec", [], "PROVIDER_ID", "f-u0g-tec", "bkk"),
+    ],
+)
+def test_all_real_providers_load_across_config_layers(
+    provider_settings,
+    monkeypatch,
+    provider_name,
+    default_stop_ids,
+    preserved_key,
+    expected_preserved,
+    sibling,
+):
+    real_defaults = _load_real_provider_defaults(monkeypatch, provider_settings)
+    defaults_snapshot = deepcopy(real_defaults)
+    default_py_snapshot = deepcopy(app_config.default_config.PROVIDER_CONFIG)
+
+    # 1. Missing local.py: real provider defaults + real default.py
+    monkeypatch.setattr(app_config, "local_config", None)
+    provider_settings.get_provider_config.cache_clear()
+    without_local = provider_settings.get_provider_config(provider_name)
+    assert without_local["STOP_IDS"] == default_stop_ids
+    assert without_local[preserved_key] == expected_preserved
+    assert without_local["RATE_LIMIT_DELAY"] == 0.5
+    if provider_name == "stib":
+        assert without_local["STIB_STOPS"][0]["id"] == "5710"
+    assert real_defaults == defaults_snapshot
+    assert app_config.default_config.PROVIDER_CONFIG == default_py_snapshot
+
+    # 2. Partial local.py: overrides target provider while preserving defaults & siblings
+    local_override = {
+        provider_name: {
+            "stops": [{"id": "LOCAL_STOP"}],
+            "provider_specific": {"RATE_LIMIT_DELAY": 2.5},
+        }
+    }
+    local_snapshot = deepcopy(local_override)
+    monkeypatch.setattr(
+        app_config, "local_config", SimpleNamespace(PROVIDER_CONFIG=local_override)
+    )
+    provider_settings.get_provider_config.cache_clear()
+    with_partial_local = provider_settings.get_provider_config(provider_name)
+    assert with_partial_local["STOP_IDS"] == ["LOCAL_STOP"]
+    assert with_partial_local["stops"] == [{"id": "LOCAL_STOP"}]
+    assert with_partial_local["provider_specific"]["RATE_LIMIT_DELAY"] == 2.5
+    assert with_partial_local[preserved_key] == expected_preserved
+    if provider_name in default_py_snapshot:
+        assert (
+            with_partial_local["provider_specific"]["CACHE_DIR"]
+            == default_py_snapshot[provider_name]["provider_specific"]["CACHE_DIR"]
+        )
+    sibling_merged = provider_settings.get_provider_config(sibling)
+    expected_sibling_stops = [
+        stop["id"] for stop in default_py_snapshot[sibling]["stops"]
+    ]
+    assert sibling_merged["STOP_IDS"] == expected_sibling_stops
+    assert real_defaults == defaults_snapshot
+    assert app_config.default_config.PROVIDER_CONFIG == default_py_snapshot
+    assert local_override == local_snapshot
+
+    # 3. Missing default.py: falls back to real provider defaults (with and without local.py)
+    monkeypatch.setattr(app_config, "default_config", None)
+    monkeypatch.setattr(app_config, "local_config", None)
+    provider_settings.get_provider_config.cache_clear()
+    provider_only = provider_settings.get_provider_config(provider_name)
+    assert provider_only == defaults_snapshot[provider_name]
+    assert provider_only is not real_defaults[provider_name]
+
+    monkeypatch.setattr(
+        app_config, "local_config", SimpleNamespace(PROVIDER_CONFIG=local_override)
+    )
+    provider_settings.get_provider_config.cache_clear()
+    without_default = provider_settings.get_provider_config(provider_name)
+    assert without_default["STOP_IDS"] == ["LOCAL_STOP"]
+    assert without_default[preserved_key] == expected_preserved
+    assert without_default["RATE_LIMIT_DELAY"] == 0.5
+    assert without_default["provider_specific"]["RATE_LIMIT_DELAY"] == 2.5
+    assert real_defaults == defaults_snapshot
+    assert local_override == local_snapshot
+
+
+def test_default_provider_config_overrides_default_prefixed_keys(
+    provider_settings, monkeypatch
+):
+    provider_settings.register_provider_config(
+        "bkk",
+        {"STOP_IDS": ["F01110"], "MONITORED_LINES": ["3000"], "RATE_LIMIT_DELAY": 0.5},
+    )
+    monkeypatch.setattr(
+        app_config,
+        "default_config",
+        SimpleNamespace(
+            BKK_STOP_IDS=["F01112"],
+            BKK_RATE_LIMIT_DELAY=1.5,
+            PROVIDER_CONFIG={"bkk": {"stops": [{"id": "F01113"}]}},
+        ),
+    )
+    monkeypatch.setattr(app_config, "local_config", None)
+
+    merged = provider_settings.get_provider_config("bkk")
+    assert merged["STOP_IDS"] == ["F01113"]
+    assert merged["RATE_LIMIT_DELAY"] == 1.5
+    assert merged["MONITORED_LINES"] == ["3000"]
+
+
+def test_tec_alias_and_letec_canonical_precedence_across_layers(
+    provider_settings, monkeypatch
+):
+    provider_settings.register_provider_config(
+        "letec",
+        {
+            "STOP_IDS": ["prov"],
+            "provider_specific": {
+                "only_prov": "p",
+                "def_alias": "p",
+                "def_canon": "p",
+                "loc_alias": "p",
+                "loc_canon": "p",
+            },
+        },
+    )
+    default_provider_config = {
+        "tec": {
+            "stops": [{"id": "def_tec"}],
+            "provider_specific": {
+                "def_alias": "dt",
+                "def_canon": "dt",
+                "loc_alias": "dt",
+                "loc_canon": "dt",
+            },
+        },
+        "letec": {
+            "stops": [{"id": "def_letec"}],
+            "provider_specific": {
+                "def_canon": "dl",
+                "loc_alias": "dl",
+                "loc_canon": "dl",
+            },
+        },
+    }
+    local_provider_config = {
+        "tec": {
+            "stops": [{"id": "loc_tec"}],
+            "provider_specific": {"loc_alias": "lt", "loc_canon": "lt"},
+        },
+        "letec": {
+            "stops": [{"id": "loc_letec"}],
+            "provider_specific": {"loc_canon": "ll"},
+        },
+    }
+    default_snapshot = deepcopy(default_provider_config)
+    local_snapshot = deepcopy(local_provider_config)
+
+    monkeypatch.setattr(
+        app_config,
+        "default_config",
+        SimpleNamespace(PROVIDER_CONFIG=default_provider_config),
+    )
+    monkeypatch.setattr(
+        app_config,
+        "local_config",
+        SimpleNamespace(PROVIDER_CONFIG=local_provider_config),
+    )
+
+    for lookup_name in ("letec", "tec"):
+        merged = provider_settings.get_provider_config(lookup_name)
+        assert merged["STOP_IDS"] == ["loc_letec"]
+        assert merged["provider_specific"] == {
+            "only_prov": "p",
+            "def_alias": "dt",
+            "def_canon": "dl",
+            "loc_alias": "lt",
+            "loc_canon": "ll",
+        }
+
+    # Local alias alone still overrides default.py canonical entry.
+    provider_settings.get_provider_config.cache_clear()
+    monkeypatch.setattr(
+        app_config,
+        "local_config",
+        SimpleNamespace(PROVIDER_CONFIG={"tec": local_provider_config["tec"]}),
+    )
+    merged_local_alias_only = provider_settings.get_provider_config("letec")
+    assert merged_local_alias_only["STOP_IDS"] == ["loc_tec"]
+    assert merged_local_alias_only["provider_specific"] == {
+        "only_prov": "p",
+        "def_alias": "dt",
+        "def_canon": "dl",
+        "loc_alias": "lt",
+        "loc_canon": "lt",
+    }
+    assert default_provider_config == default_snapshot
+    assert local_provider_config == local_snapshot
+
+
+def test_none_stops_in_provider_config_preserves_defaults(
+    provider_settings, monkeypatch
+):
+    provider_settings.register_provider_config(
+        "bkk", {"STOP_IDS": ["F01110"], "MONITORED_LINES": []}
+    )
+    monkeypatch.setattr(
+        app_config,
+        "default_config",
+        SimpleNamespace(
+            PROVIDER_CONFIG={
+                "bkk": {
+                    "stops": [{"id": "F01111"}],
+                    "monitored_lines": ["3060"],
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        app_config,
+        "local_config",
+        SimpleNamespace(
+            PROVIDER_CONFIG={"bkk": {"stops": None, "monitored_lines": ["3040"]}}
+        ),
+    )
+
+    merged = provider_settings.get_provider_config("bkk")
+    assert merged["STOP_IDS"] == ["F01111"]
+    assert merged["stops"] == [{"id": "F01111"}]
+    assert merged["MONITORED_LINES"] == ["3040"]
+
+    # None stops in default.py preserves provider default STOP_IDS without adding stops: None.
+    provider_settings.get_provider_config.cache_clear()
+    monkeypatch.setattr(
+        app_config,
+        "default_config",
+        SimpleNamespace(PROVIDER_CONFIG={"bkk": {"stops": None}}),
+    )
+    monkeypatch.setattr(app_config, "local_config", None)
+    merged_from_default = provider_settings.get_provider_config("bkk")
+    assert merged_from_default["STOP_IDS"] == ["F01110"]
+    assert "stops" not in merged_from_default
+
+    # Explicit empty stops list still clears STOP_IDS and stops.
+    provider_settings.get_provider_config.cache_clear()
+    monkeypatch.setattr(
+        app_config,
+        "default_config",
+        SimpleNamespace(PROVIDER_CONFIG={"bkk": {"stops": [{"id": "F01111"}]}}),
+    )
+    monkeypatch.setattr(
+        app_config,
+        "local_config",
+        SimpleNamespace(PROVIDER_CONFIG={"bkk": {"stops": []}}),
+    )
+    cleared = provider_settings.get_provider_config("bkk")
+    assert cleared["STOP_IDS"] == []
+    assert cleared["stops"] == []
