@@ -116,48 +116,57 @@ def get_provider_config(provider_name: str) -> Dict[str, Any]:
     config = deepcopy(PROVIDER_DEFAULTS.get(provider_name, {}))
     logger.debug(f"Starting with provider defaults for {provider_name}: {redact_config(config)}")
 
-    # Get all possible keys for this provider
-    possible_keys = set(config.keys())  # Start with keys from provider defaults
-    possible_keys.update(
-        get_config("PROVIDER_KEYS", {}).get(provider_name, [])
-    )  # Add keys from PROVIDER_KEYS
+    # Collect all possible prefixed keys across provider defaults, default.py, and local.py
+    possible_keys = set(config.keys())
+    for module in (app_config.default_config, app_config.local_config):
+        provider_keys = getattr(module, "PROVIDER_KEYS", None)
+        if isinstance(provider_keys, dict):
+            possible_keys.update(provider_keys.get(provider_name) or ())
     logger.debug(f"Possible keys for {provider_name}: {possible_keys}")
 
-    # Merge values from default.py (overrides provider defaults)
     provider_upper = provider_name.upper()
 
-    # First, check for keys with provider prefix
-    for key in possible_keys:
-        default_key = (
-            f"{provider_upper}_{key}" if not key.startswith(provider_upper) else key
-        )
-        default_value = get_config(default_key)
-        logger.debug(
-            f"Looking for default value for {default_key}: "
-            f"{redact_config_value(default_key, default_value)}"
-        )
-        if default_value is not None:
-            if (
-                key in config
-                and isinstance(config[key], dict)
-                and isinstance(default_value, dict)
-            ):
-                config[key] = deep_update(config[key], deepcopy(default_value))
-            else:
-                config[key] = deepcopy(default_value)
-
-    # get_config resolves a whole key at once. Read each mapping separately
-    # so a local override for one provider cannot hide the other defaults.
+    # Apply each config module in precedence order (default.py, then local.py)
+    # so local prefixed overrides beat default.py PROVIDER_CONFIG and partial
+    # local overrides cannot hide other provider defaults.
     for source, module in (
         ("default.py", app_config.default_config),
         ("local.py", app_config.local_config),
     ):
-        provider_map = getattr(module, "PROVIDER_CONFIG", {})
-        for alias, canonical in PROVIDER_ALIASES.items():
-            if canonical == provider_name and alias in provider_map:
-                config = deep_update(config, provider_map[alias])
-        if provider_name in provider_map:
-            config = deep_update(config, provider_map[provider_name])
+        if module is None:
+            continue
+
+        layer_keys = sorted(possible_keys | set(config.keys()))
+        for key in layer_keys:
+            prefixed_key = (
+                f"{provider_upper}_{key}" if not key.startswith(provider_upper) else key
+            )
+            value = getattr(module, prefixed_key, None)
+            logger.debug(
+                f"Looking for {source} value for {prefixed_key}: "
+                f"{redact_config_value(prefixed_key, value)}"
+            )
+            if value is not None:
+                if (
+                    key in config
+                    and isinstance(config[key], dict)
+                    and isinstance(value, dict)
+                ):
+                    config[key] = deep_update(config[key], deepcopy(value))
+                else:
+                    config[key] = deepcopy(value)
+
+        provider_map = getattr(module, "PROVIDER_CONFIG", None)
+        if isinstance(provider_map, dict):
+            for alias, canonical in PROVIDER_ALIASES.items():
+                if canonical == provider_name:
+                    alias_entry = provider_map.get(alias)
+                    if isinstance(alias_entry, dict):
+                        config = deep_update(config, alias_entry)
+            provider_entry = provider_map.get(provider_name)
+            if isinstance(provider_entry, dict):
+                config = deep_update(config, provider_entry)
+
         logger.debug(f"After {source} for {provider_name}: {redact_config(config)}")
 
     return config
