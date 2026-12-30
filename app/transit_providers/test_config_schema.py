@@ -332,3 +332,57 @@ def test_missing_default_file_keeps_provider_and_local_settings(provider_setting
     result = provider_settings.get_provider_config("bkk")
     assert result["STOP_IDS"] == ["local"]
     assert result["limit"] == 1
+
+
+@pytest.mark.parametrize(
+    "local_attrs",
+    [
+        {"PROVIDER_CONFIG": None},
+        {"PROVIDER_CONFIG": {"bkk": None, "tec": None}},
+        {"PROVIDER_KEYS": None},
+        {"PROVIDER_KEYS": {"bkk": None}},
+    ],
+)
+def test_none_provider_config_and_entries_keep_defaults(
+    provider_settings, monkeypatch, local_attrs
+):
+    defaults = {
+        "bkk": {"stops": [{"id": "F01111"}]},
+        "letec": {"provider_specific": {"delay": 1}},
+    }
+    monkeypatch.setattr(
+        app_config, "default_config", SimpleNamespace(PROVIDER_CONFIG=defaults)
+    )
+    monkeypatch.setattr(app_config, "local_config", SimpleNamespace(**local_attrs))
+
+    assert provider_settings.get_provider_config("bkk")["STOP_IDS"] == ["F01111"]
+    assert provider_settings.get_provider_config("letec")["provider_specific"] == {
+        "delay": 1
+    }
+
+
+def test_local_prefixed_keys_override_default_provider_config(
+    provider_settings, monkeypatch
+):
+    defaults = {"bkk": {"stops": [{"id": "F01111"}]}}
+    monkeypatch.setattr(
+        app_config, "default_config", SimpleNamespace(PROVIDER_CONFIG=defaults)
+    )
+    monkeypatch.setattr(
+        app_config, "local_config", SimpleNamespace(BKK_STOP_IDS=["F09999"])
+    )
+    provider_settings.register_provider_config("bkk", {"STOP_IDS": ["F01110"]})
+
+    assert provider_settings.get_provider_config("bkk")["STOP_IDS"] == ["F09999"]
+
+    # Within local.py itself, PROVIDER_CONFIG still takes precedence over prefixed keys.
+    provider_settings.get_provider_config.cache_clear()
+    monkeypatch.setattr(
+        app_config,
+        "local_config",
+        SimpleNamespace(
+            BKK_STOP_IDS=["F09999"],
+            PROVIDER_CONFIG={"bkk": {"stops": [{"id": "F08888"}]}},
+        ),
+    )
+    assert provider_settings.get_provider_config("bkk")["STOP_IDS"] == ["F08888"]
