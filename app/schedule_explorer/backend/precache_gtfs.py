@@ -137,6 +137,7 @@ def precache_gtfs(data_dir: str | Path, max_cpu_percent: float = 85.0, check_int
         "trips": {trip_id: asdict(trip) for trip_id, trip in feed.trips.items()},
         "stop_times_dict": feed.stop_times_dict,
         "agencies": {agency_id: asdict(agency) for agency_id, agency in feed.agencies.items()},
+        "shapes": {shape_id: asdict(shape) for shape_id, shape in feed.shapes.items()},
     }
     check_cpu_usage()
     

@@ -723,6 +723,7 @@ class FlixbusFeed:
         default_factory=dict
     )  # trip_id -> list of stop times
     agencies: Dict[str, Agency] = field(default_factory=dict)  # agency_id -> Agency
+    shapes: Dict[str, Shape] = field(default_factory=dict)  # shape_id -> Shape
     _feed: Optional["FlixbusFeed"] = field(default=None, repr=False)
     # (route_id, direction) -> stops of all its trips, see routes_serving
     _served_stops: Optional[Dict[tuple, Set[str]]] = field(
@@ -810,6 +811,22 @@ class FlixbusFeed:
                                 sid in (start_id, end_id)
                                 for sid, _ in intermediate_stops
                             ):
+                                reversed_direction_id = (
+                                    "1" if route.direction_id == "0" else "0"
+                                )
+                                opposite_route = next(
+                                    (
+                                        variant
+                                        for variant in route_variants
+                                        if variant.direction_id == reversed_direction_id
+                                    ),
+                                    None,
+                                )
+                                reversed_shape = (
+                                    opposite_route.shape
+                                    if opposite_route and opposite_route.shape is not None
+                                    else route.shape
+                                )
                                 # Create a new route object with reversed direction_id
                                 reversed_route = Route(
                                     route_id=route.route_id,
@@ -817,7 +834,7 @@ class FlixbusFeed:
                                     trip_id=route.trip_id,
                                     service_days=route.service_days,
                                     stops=route.stops,
-                                    shape=route.shape,
+                                    shape=reversed_shape,
                                     short_name=route.short_name,
                                     long_name=route.long_name,
                                     route_type=route.route_type,
@@ -826,9 +843,7 @@ class FlixbusFeed:
                                     agency_id=route.agency_id,
                                     headsigns=route.headsigns,
                                     service_ids=route.service_ids,
-                                    direction_id=(
-                                        "1" if route.direction_id == "0" else "0"
-                                    ),
+                                    direction_id=reversed_direction_id,
                                     trips=route.trips,  # Copy trips list
                                     _feed=route._feed,  # Copy feed reference
                                 )
@@ -894,14 +909,33 @@ class FlixbusFeed:
                 trips_by_route[trip.route_id] = []
             trips_by_route[trip.route_id].append(trip)
 
+        # Index routes by route_id and direction, and shapes by shape_id so each
+        # matched trip uses its own shape (or its direction's shape) rather than
+        # always falling back to the first direction in self.routes.
+        routes_by_id: Dict[str, List[Route]] = {}
+        routes_by_direction: Dict[tuple, Route] = {}
+        shapes_by_id: Dict[str, Shape] = dict(self.shapes)
+        for route in self.routes:
+            routes_by_id.setdefault(route.route_id, []).append(route)
+            direction = "0" if route.direction_id is None else str(route.direction_id)
+            routes_by_direction.setdefault((route.route_id, direction), route)
+            if route.shape and route.shape.shape_id not in shapes_by_id:
+                shapes_by_id[route.shape.shape_id] = route.shape
+
         # Check each route's trips
         for route_id, trips in trips_by_route.items():
-            # Find the base route for this trip
-            base_route = next((r for r in self.routes if r.route_id == route_id), None)
-            if not base_route:
+            route_variants = routes_by_id.get(route_id)
+            if not route_variants:
                 continue
+            fallback_route = route_variants[0]
 
             for trip in trips:
+                trip_direction = (
+                    "0" if trip.direction_id is None else str(trip.direction_id)
+                )
+                base_route = routes_by_direction.get(
+                    (route_id, trip_direction), fallback_route
+                )
                 # Get stop times for this trip
                 stop_times = sorted(trip.stop_times, key=lambda x: x.stop_sequence)
                 if (
@@ -982,6 +1016,14 @@ class FlixbusFeed:
                         ):
                             service_days.add(cal_date.date.strftime("%A").lower())
 
+                trip_shape = (
+                    shapes_by_id.get(trip.shape_id)
+                    if trip.shape_id is not None
+                    else None
+                )
+                if trip_shape is None:
+                    trip_shape = base_route.shape
+
                 # Create a new route object with this trip's specific times
                 route = Route(
                     route_id=base_route.route_id,
@@ -989,7 +1031,7 @@ class FlixbusFeed:
                     trip_id=trip.id,
                     service_days=sorted(list(service_days)),
                     stops=route_stops,
-                    shape=base_route.shape,
+                    shape=trip_shape,
                     short_name=base_route.short_name,
                     long_name=base_route.long_name,
                     route_type=base_route.route_type,
@@ -1222,8 +1264,8 @@ def load_translations(gtfs_dir: str) -> dict[str, dict[str, str]]:
     return translations
 
 
-# Rebuild caches written before each direction used its most common stop pattern.
-CACHE_VERSION = "4.0.0.4"
+# Rebuild caches written before shapes were stored on the feed for per-trip lookup.
+CACHE_VERSION = "4.0.0.5"
 
 
 def serialize_gtfs_data(feed: "FlixbusFeed") -> bytes:
@@ -1243,6 +1285,9 @@ def serialize_gtfs_data(feed: "FlixbusFeed") -> bytes:
             "stop_times_dict": feed.stop_times_dict,
             "agencies": {
                 agency_id: asdict(agency) for agency_id, agency in feed.agencies.items()
+            },
+            "shapes": {
+                shape_id: asdict(shape) for shape_id, shape in feed.shapes.items()
             },
         }
 
@@ -1376,6 +1421,12 @@ def deserialize_gtfs_data(data: bytes) -> "FlixbusFeed":
             for agency_id, agency_data in raw_data["agencies"].items():
                 agencies[agency_id] = Agency(**agency_data)
 
+        # Convert shapes
+        shapes = {}
+        if "shapes" in raw_data:
+            for shape_id, shape_data in raw_data["shapes"].items():
+                shapes[shape_id] = Shape(**shape_data)
+
         # Convert routes
         routes = []
         for route_data in raw_data["routes"]:
@@ -1391,9 +1442,13 @@ def deserialize_gtfs_data(data: bytes) -> "FlixbusFeed":
             ]
             route_data["stops"] = route_stops
 
-            # Convert shape if present
+            # Convert shape if present, sharing the deserialized Shape object from feed.shapes
             if route_data.get("shape"):
-                route_data["shape"] = Shape(**route_data["shape"])
+                shape_data = route_data["shape"]
+                shape_id = shape_data.get("shape_id")
+                route_data["shape"] = (
+                    shapes.get(shape_id) if shape_id is not None else None
+                ) or Shape(**shape_data)
 
             # Add trips to route
             route_trips = []
@@ -1432,6 +1487,7 @@ def deserialize_gtfs_data(data: bytes) -> "FlixbusFeed":
             trips=trips,
             stop_times_dict=raw_data["stop_times_dict"],
             agencies=agencies,
+            shapes=shapes,
         )
 
         logger.info(
@@ -2088,7 +2144,8 @@ def load_feed(
         trip_id = str(row["trip_id"])
         route_id = str(row["route_id"])
         service_id = str(row["service_id"])
-        direction_id = str(getattr(row, "direction_id", "0"))
+        raw_direction = row["direction_id"] if "direction_id" in row else None
+        direction_id = str(raw_direction) if pd.notna(raw_direction) else "0"
         headsign = getattr(row, "trip_headsign", None)
 
         # Collect service IDs for each route
@@ -2234,6 +2291,7 @@ def load_feed(
         trips=trips,
         stop_times_dict=stop_times_dict,
         agencies=agencies,
+        shapes=shapes,
     )
     logger.info(f"Created feed object in {time.time() - t0:.2f} seconds")
 
